@@ -252,7 +252,9 @@ static CONFIG g_config = {
     1,      // enable_as_superspeed
     CY_U3P_DS_THREE_QUARTER_STRENGTH,   // pport_drive_strength
     16*1024,  // dma_buffer_size - optimized value from Cypress AN86947
-    2,      // dma_buffer_count - optimized value from Cypress AN86947
+    4,      // dma_buffer_count: 4 (was 2, from Cypress AN86947). With 2, a short packet committed between two full
+            // 16 KiB ones leaves the FPGA waiting for a buffer, so GPIF fill and USB drain take turns. 2 directions
+            // x 4 x 16 KiB + 4 KiB control + 1 KiB EP0 = 133 KiB of the 176 KiB DMA buffer heap (cyfxtx.c).
     0,      // manual_dma
     434*2   // sb_baud_div
 };
