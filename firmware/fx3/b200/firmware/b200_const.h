@@ -75,6 +75,7 @@
 #define B200_VREQ_TOGGLE_GPIF_RESET     (uint8_t)(0x72)
 #define B200_VREQ_GET_USB_SPEED         (uint8_t)(0x80)
 #define B200_VREQ_GET_STATUS            (uint8_t)(0x83)
+#define B200_VREQ_GET_PART_INFO         (uint8_t)(0x84)   /* part number, FX3 SDK version, SYS_CLK */
 #define B200_VREQ_RESET_DEVICE          (uint8_t)(0x99)
 #define B200_VREQ_EEPROM_WRITE          (uint8_t)(0xBA)
 #define B200_VREQ_EEPROM_READ           (uint8_t)(0xBB)

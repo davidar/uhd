@@ -2007,6 +2007,26 @@ CyBool_t usb_setup_callback(uint32_t data0, uint32_t data1) {
                 break;
             }
 
+            /* What silicon and library this is. [0] CyU3PPartNumber_t (0 = CYUSB3014, 1 = 3012, 2 = 3013,
+             * 3 = 3011; the package and temperature grade are not readable), [1..3] SDK major/minor/patch,
+             * [4..7] SYS_CLK in Hz (little-endian), [8..9] SDK build (little-endian). */
+            case B200_VREQ_GET_PART_INFO: {
+                uint32_t sysclk = 0;
+                CyU3PDeviceGetSysClkFreq(&sysclk);
+                g_vendor_req_buffer[0] = (uint8_t) CyU3PDeviceGetPartNumber();
+                g_vendor_req_buffer[1] = CYFX_VERSION_MAJOR;
+                g_vendor_req_buffer[2] = CYFX_VERSION_MINOR;
+                g_vendor_req_buffer[3] = CYFX_VERSION_PATCH;
+                g_vendor_req_buffer[4] = (uint8_t)(sysclk);
+                g_vendor_req_buffer[5] = (uint8_t)(sysclk >> 8);
+                g_vendor_req_buffer[6] = (uint8_t)(sysclk >> 16);
+                g_vendor_req_buffer[7] = (uint8_t)(sysclk >> 24);
+                g_vendor_req_buffer[8] = (uint8_t)(CYFX_VERSION_BUILD);
+                g_vendor_req_buffer[9] = (uint8_t)(CYFX_VERSION_BUILD >> 8);
+                CyU3PUsbSendEP0Data(10, g_vendor_req_buffer);
+                break;
+            }
+
             default:
                 msg("! Unknown VREQ %02X", (uint32_t)bRequest);
                 handled = CyFalse;
