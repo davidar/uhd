@@ -216,6 +216,14 @@ transfer to them (ENOENT, which libusb reports as LIBUSB_ERROR_IO) before anythi
 leave the control pair alone on net firmware. The firmware itself survives the sequence (bind, auto-detach, FPGA
 load, GPIF reset) with the NCM channels absent; the logic test replays it.
 
+## The settings bus
+
+Net builds leave out the settings-bus thread (`ENABLE_FPGA_SB`). That thread copies the USB event log to the FPGA over
+the bit-banged settings bus, at the main thread's priority and without a time slice. Under sustained host-to-board
+NCM traffic the event log keeps moving, the copy never ends, and the main thread, which clears the watchdog, stops
+running: from about 1000 datagrams/s the 1.5 s hardware watchdog reset the chip into the bootloader. Only the stock
+FPGA image reads the settings bus, and the stock image cannot drive the NCM function.
+
 ## Building
 
 Build as the vendor firmware (`../README.md`): `make` in `firmware/` with the FX3 SDK set up. The switches are make
@@ -262,8 +270,8 @@ NCM framing, on Linux with the stock `cdc_ncm`:
 - Layout B enumerates, `cdc_ncm` binds and holds the carrier off until SET_NET_CARRIER(1), and the data pair keeps
   working beside it. Board-to-host NTBs on GPIF thread 3 reach the host interface, and host-to-board datagrams
   reach the FPGA.
-- Sustained host-to-board traffic from about 1000 datagrams/s starves the main thread's watchdog clear and the chip
-  resets into the bootloader; the net2 heap does not change that.
+- net2: the NCM channels allocate on the real heap, but sustained host-to-board traffic of about 2000 datagrams/s
+  still lets the watchdog reset the chip after tens of seconds.
 
 Not run on hardware:
 

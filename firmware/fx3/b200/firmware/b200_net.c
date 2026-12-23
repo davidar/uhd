@@ -199,7 +199,7 @@ static void chk(CyU3PReturnStatus_t s) { if (s != CY_U3P_SUCCESS) n_dma_err++; }
 #define NET_STR(x)  NET_STR_(x)
 const char net_build_id[] __attribute__ ((used, aligned (4))) =
     "b200-net2 seg=" NET_STR(NET_MAX_SEGMENT) " ntbout=" NET_STR(NET_NTB_OUT_MAX) " ncmin=" NET_STR(NET_IN_BUF_COUNT)
-    " ncmout=" NET_STR(NET_OUT_BUF_COUNT) " data=" NET_STR(NET2_DATA_BUFS);
+    " ncmout=" NET_STR(NET_OUT_BUF_COUNT) " data=" NET_STR(NET2_DATA_BUFS) " sb=0";
 static uint16_t data_pair_count, data_pair_size;
 
 void net_note_data_pair(uint16_t count, uint16_t size)

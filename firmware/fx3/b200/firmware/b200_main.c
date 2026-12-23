@@ -51,7 +51,13 @@
 #define   ENABLE_MANUAL_DMA_XFER_FROM_HOST
 #define   ENABLE_MANUAL_DMA_XFER_TO_HOST
 //#define   ENABLE_DMA_BUFFER_PACKET_DEBUG
+#if !B200_NET
+/* Not in net builds (NET_NOTES.md "The settings bus"): the settings-bus thread copies the USB event log to the FPGA
+ * over the bit-banged settings bus at the main thread's priority, and under sustained CDC-NCM traffic (>= 1000
+ * datagrams/s) that starves the main thread's watchdog clear until the 1.5 s watchdog resets the chip. Only the stock
+ * FPGA image reads the settings bus, and the stock image cannot drive the NCM function. */
 #define ENABLE_FPGA_SB              // Be careful: this will add an ever-so-slight delay to some operations (e.g. AD3961 tune)
+#endif
 #define ENABLE_RE_ENUM_THREAD
 #define ENABLE_USB_EVENT_LOGGING
 //#define PREVENT_LOW_POWER_MODE
