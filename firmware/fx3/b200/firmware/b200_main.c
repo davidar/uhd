@@ -2668,6 +2668,11 @@ void thread_fpga_config_entry(uint32_t input) {
  * FX3 for slave-fifo, and enters an infinite loop where it simply updates the
  * watchdog timer and does some minor power management state checking.
  */
+#if B200_NET
+static CyU3PTimer g_wdt_timer;
+static void wdt_timer_cb(uint32_t arg) { (void)arg; CyU3PSysWatchDogClear(); }
+#endif
+
 void thread_main_app_entry(uint32_t input) {
     //msg("thread_main_app_entry");
 
@@ -3121,6 +3126,14 @@ void CyFxApplicationDefine(void) {
 
     /* Turn on the Watchdog Timer. */
     CyU3PSysWatchDogConfigure(CyTrue, WATCHDOG_TIMEOUT);
+#if B200_NET
+    /* Net builds: the main thread (priority 8, clears the watchdog every 500 ms) stops getting the CPU under sustained
+     * host->board CDC-NCM traffic (~2 k datagrams/s for tens of seconds was enough even without the settings-bus
+     * thread) and the chip resets into the bootloader. The clear also runs from an RTOS timer: the ThreadX timer
+     * thread sits above every application thread, so only an interrupt storm or a dead kernel stops it, which is what
+     * the watchdog is for (NET_NOTES.md "Watchdog"). */
+    CyU3PTimerCreate(&g_wdt_timer, wdt_timer_cb, 0, WATCHDOG_TIMEOUT / 4, WATCHDOG_TIMEOUT / 4, CYU3P_AUTO_ACTIVATE);
+#endif
 
     /* Go do something. Probably not useful, because you aren't configured. */
     g_fx3_state = STATE_UNCONFIGURED;

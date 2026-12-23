@@ -224,6 +224,18 @@ NCM traffic the event log keeps moving, the copy never ends, and the main thread
 running: from about 1000 datagrams/s the 1.5 s hardware watchdog reset the chip into the bootloader. Only the stock
 FPGA image reads the settings bus, and the stock image cannot drive the NCM function.
 
+## Watchdog
+
+The main thread (priority 8) clears the 1.5 s hardware watchdog every 500 ms. Even without the settings-bus thread it
+can miss the CPU for longer than that under sustained host-to-board NCM traffic: at about 2000 datagrams/s the chip
+reset after tens of seconds. Each OUT datagram costs one USB transfer and one DMA buffer, and the SDK's threads below
+priority 8 do that work; which part of it starves the main thread is not attributed.
+
+Net builds therefore also clear the watchdog from a 375 ms ThreadX timer. The timer thread sits above every
+application thread, so thread-level starvation cannot stop the clear, while an interrupt storm or a dead kernel still
+resets the chip, which is what the watchdog is for. With the timer, sustained floods from 1 k to 40 k datagrams/s
+(3 s each) ran without a reset.
+
 ## Building
 
 Build as the vendor firmware (`../README.md`): `make` in `firmware/` with the FX3 SDK set up. The switches are make
@@ -239,8 +251,8 @@ variables:
 | `NET_MAX_SEGMENT` | 1514 | wMaxSegmentSize (1514 to 8192) |
 | `NET_NTB_OUT_MAX` | from `NET_MAX_SEGMENT` | dwNtbOutMaxSize |
 
-With `B200_NET2=1` the image contains the string "b200-net2 seg=... ntbout=... ncmin=... ncmout=... data=..." for
-tools that classify a hex file.
+With `B200_NET2=1` the image contains the string "b200-net2 seg=... ntbout=... ncmin=... ncmout=... data=... sb=0
+wdt=timer" for tools that classify a hex file.
 
 ## Testing
 
@@ -270,8 +282,9 @@ NCM framing, on Linux with the stock `cdc_ncm`:
 - Layout B enumerates, `cdc_ncm` binds and holds the carrier off until SET_NET_CARRIER(1), and the data pair keeps
   working beside it. Board-to-host NTBs on GPIF thread 3 reach the host interface, and host-to-board datagrams
   reach the FPGA.
-- net2: the NCM channels allocate on the real heap, but sustained host-to-board traffic of about 2000 datagrams/s
-  still lets the watchdog reset the chip after tens of seconds.
+- net2: the four 16 KiB NCM IN and four 2 KiB OUT buffers allocate on the real heap. A full control plane and
+  sample streams ran over IPv6/UDP, the host configured by router advertisements from the board alone, and floods up
+  to 40 k datagrams/s ran without a reset.
 
 Not run on hardware:
 
