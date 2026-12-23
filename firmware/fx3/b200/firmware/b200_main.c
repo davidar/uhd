@@ -1257,6 +1257,9 @@ void b200_fw_start(void) {
     //dma_channel_config.size = data_buffer_size;
     dma_channel_config.size = data_buffer_size_from_host;
     dma_channel_config.count = data_buffer_count;
+#ifdef B200_OUT_BUFS
+    if (num_packets_per_burst > 1) dma_channel_config.count = B200_OUT_BUFS;  /* USB 3 only */
+#endif
     dma_channel_config.prodSckId = PRODUCER_DATA_SOCKET;
     dma_channel_config.consSckId = DATA_TX_PPORT_SOCKET;
     dma_channel_config.dmaMode = CY_U3P_DMA_MODE_BYTE;
@@ -1300,6 +1303,10 @@ CY_U3P_DMA_CB_CONS_SUSP |
 
     /* Create a DMA AUTO channel for P2U transfer. */
     dma_channel_config.size = data_buffer_size_to_host;
+    dma_channel_config.count = data_buffer_count;
+#ifdef B200_IN_BUFS
+    if (num_packets_per_burst > 1) dma_channel_config.count = B200_IN_BUFS;   /* USB 3 only */
+#endif
     dma_channel_config.prodSckId = DATA_RX_PPORT_SOCKET;
     dma_channel_config.consSckId = CONSUMER_DATA_SOCKET;
     dma_channel_config.notification = 0 |

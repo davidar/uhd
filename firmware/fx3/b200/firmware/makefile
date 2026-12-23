@@ -20,6 +20,18 @@ MODULE = b200_main
 
 SOURCE += $(MODULE).c b200_i2c.c b200_usb_descriptors.c ../common/common_helpers.c ../common/common_descriptors.c cyfxtx.c
 
+# Throughput experiments, unset by default: B200_USB3_BURST (SuperSpeed packets per burst, vendor value 8, at most
+# 16), B200_IN_BUFS / B200_OUT_BUFS (data DMA buffers per direction at SuperSpeed, overriding dma_buffer_count).
+ifdef B200_USB3_BURST
+CCFLAGS += -DB200_USB3_BURST=$(B200_USB3_BURST)
+endif
+ifdef B200_IN_BUFS
+CCFLAGS += -DB200_IN_BUFS=$(B200_IN_BUFS)
+endif
+ifdef B200_OUT_BUFS
+CCFLAGS += -DB200_OUT_BUFS=$(B200_OUT_BUFS)
+endif
+
 INCFLAGS = -I../common
 
 LDLIBS  += \
