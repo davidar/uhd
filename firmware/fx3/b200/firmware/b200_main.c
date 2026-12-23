@@ -257,9 +257,14 @@ static CONFIG g_config = {
     1,      // enable_as_superspeed
     CY_U3P_DS_THREE_QUARTER_STRENGTH,   // pport_drive_strength
     16*1024,  // dma_buffer_size - optimized value from Cypress AN86947
+#if B200_NET && B200_NET2
+    NET2_DATA_BUFS, // dma_buffer_count on net2: the FPGA image carries everything on the NCM pair, which gets the
+            // heap (NET_NOTES.md "DMA heap"). 1 x 16 KiB per direction still serves the data pair, more slowly.
+#else
     4,      // dma_buffer_count: 4 (was 2, from Cypress AN86947). With 2, a short packet committed between two full
             // 16 KiB ones leaves the FPGA waiting for a buffer, so GPIF fill and USB drain take turns. 2 directions
             // x 4 x 16 KiB + 4 KiB control + 1 KiB EP0 = 133 KiB of the 176 KiB DMA buffer heap (cyfxtx.c).
+#endif
     0,      // manual_dma
     434*2   // sb_baud_div
 };
@@ -1371,6 +1376,9 @@ CY_U3P_DMA_CB_CONS_SUSP |   // For 'CyU3PDmaChannelSetSuspend' below
 
 
 #if B200_NET
+#if B200_NET2
+    net_note_data_pair(data_buffer_count, data_buffer_size);
+#endif
     /* The ctrl pair belongs to the CDC-NCM function: only its notification endpoint exists until the host selects
      * the data interface's alt 1 (net_setintf). */
     net_fw_start(usb_speed);

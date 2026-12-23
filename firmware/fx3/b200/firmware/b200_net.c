@@ -192,9 +192,28 @@ static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(
 static uint32_t get32(const uint8_t *p) { return p[0] | (p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 static void chk(CyU3PReturnStatus_t s) { if (s != CY_U3P_SUCCESS) n_dma_err++; }
 
+#if B200_NET2
+/* In the image's read-only data: host tools tell a net2 hex from a net hex without loading it (the running firmware
+ * answers the same question with NET_INFO [8] bit 2 / [48]). */
+#define NET_STR_(x) #x
+#define NET_STR(x)  NET_STR_(x)
+const char net_build_id[] __attribute__ ((used, aligned (4))) =
+    "b200-net2 seg=" NET_STR(NET_MAX_SEGMENT) " ntbout=" NET_STR(NET_NTB_OUT_MAX) " ncmin=" NET_STR(NET_IN_BUF_COUNT)
+    " ncmout=" NET_STR(NET_OUT_BUF_COUNT) " data=" NET_STR(NET2_DATA_BUFS);
+static uint16_t data_pair_count, data_pair_size;
+
+void net_note_data_pair(uint16_t count, uint16_t size)
+{
+    data_pair_count = count; data_pair_size = size;
+}
+#endif
+
 void net_init(void)
 {
     CyU3PMutexCreate(&net_lock, CYU3P_INHERIT);
+#if B200_NET2
+    msg("%s", net_build_id);
+#endif
 }
 
 const uint8_t *net_dev_qual_desc(void) { return net_dev_qual_desc_; }
@@ -563,12 +582,21 @@ CyBool_t net_vreq(uint8_t bRequest, uint16_t wValue, uint16_t wIndex, uint16_t w
         put32(info + 0, NET_INFO_MAGIC);
         put16(info + 4, NET_INFO_VERSION);
         put16(info + 6, NET_INFO_LEN);
-        put32(info + 8, NET_FEATURE_NCM | (NET_LAYOUT_B ? NET_FEATURE_LAYOUT_B : 0));
+        put32(info + 8, NET_FEATURE_NCM | (NET_LAYOUT_B ? NET_FEATURE_LAYOUT_B : 0) | (B200_NET2 ? NET_FEATURE_NET2 : 0));
         info[12] = carrier_en; info[13] = ncm_alt; info[14] = data_up; info[15] = out_armed;
         info[16] = in_bufs; info[17] = out_bufs; info[18] = last_drop; info[19] = insize_bad;
         put32(info + 20, n_enables); put32(info + 24, n_drops); put32(info + 28, n_setintf);
         put32(info + 32, n_clear_halt); put32(info + 36, n_alloc_fail); put32(info + 40, n_notify);
         put32(info + 44, host_in_size);
+#if B200_NET2
+        /* [48] generation 2, [49] data-pair buffers per direction (as created), [50] u16 wMaxSegmentSize, [52] u32
+         * dwNtbOutMaxSize, [56] u16 NCM OUT buffer size, [58] NCM IN / [59] NCM OUT buffers configured (got: [16] /
+         * [17]), [60] u16 data-pair buffer size (as created), [62] u16 host max datagram (SET_MAX_DATAGRAM_SIZE) */
+        info[48] = NET_GENERATION; info[49] = (uint8_t)data_pair_count;
+        put16(info + 50, NET_MAX_SEGMENT); put32(info + 52, NET_NTB_OUT_MAX); put16(info + 56, NET_OUT_BUF_SIZE);
+        info[58] = NET_IN_BUF_COUNT; info[59] = NET_OUT_BUF_COUNT;
+        put16(info + 60, data_pair_size); put16(info + 62, host_max_dgram);
+#endif
         UNLOCK_NET();
         if (len > wLength) len = wLength;
         CyU3PUsbSendEP0Data(len, info);

@@ -39,25 +39,105 @@
 
 /* NTB parameters (GET_NTB_PARAMETERS) */
 #define NET_NTB_IN_MAX              16384
-#define NET_NTB_OUT_MAX             2048
 #define NET_NDP_DIVISOR             4
 #define NET_NDP_REMAINDER           2
 #define NET_NDP_ALIGN               4
 #define NET_NTB_OUT_MAX_DGRAMS      1
+
+/* net2 (NET_NOTES.md "DMA heap"): for FPGA images that carry everything on the NCM pair, so the DMA heap goes to
+ * NCM and the data pair keeps the minimum. B200_NET2=0 builds the first net firmware unchanged. */
+#ifndef B200_NET2
+#define B200_NET2                   0
+#endif
+
+/* wMaxSegmentSize (Ethernet functional descriptor; also the GET_MAX_DATAGRAM_SIZE answer and the SET clamp). Linux
+ * cdc_ncm clamps it to [1514, 8192] and keeps the netdev MTU at min(1500, wMaxSegmentSize - 14): a larger value only
+ * raises max_mtu (the host can then set an MTU up to wMaxSegmentSize - 14). make NET_MAX_SEGMENT=8192 builds that. */
+#ifndef NET_MAX_SEGMENT
 #define NET_MAX_SEGMENT             1514
+#endif
+#if NET_MAX_SEGMENT < 1514 || NET_MAX_SEGMENT > 8192
+#error "NET_MAX_SEGMENT: cdc_ncm uses 1514..8192"
+#endif
 
-/* DMA (NET_NOTES.md "DMA heap": 176 KiB heap, of which the data pair takes 128 KiB) */
+/* dwNtbOutMaxSize: one datagram per OUT NTB (wNtbOutMaxDatagrams 1, so the FPGA parses one buffer as one frame),
+ * so the NTB only has to hold the largest datagram: NTH16 12 + NDP16 with one entry and the terminator 16 + alignment
+ * pads (payload remainder, NDP alignment, at most 3 each). 2048 (USB_CDC_NCM_NTB_MIN_OUT_SIZE) holds a 1514-byte
+ * frame; a larger segment rounds up to a 1 KiB multiple (SuperSpeed packets), e.g. 8192 -> 9216. The FPGA's NTB
+ * parser must accept NTBs and frames of the size chosen here. */
+#define NET_NTB_OUT_NEED            (NET_MAX_SEGMENT + 12 + 16 + 3 + 3)
+#ifndef NET_NTB_OUT_MAX                                         /* literal values: the build id string carries them */
+#if NET_NTB_OUT_NEED <= 2048
+#define NET_NTB_OUT_MAX             2048
+#elif NET_NTB_OUT_NEED <= 3072
+#define NET_NTB_OUT_MAX             3072
+#elif NET_NTB_OUT_NEED <= 4096
+#define NET_NTB_OUT_MAX             4096
+#elif NET_NTB_OUT_NEED <= 5120
+#define NET_NTB_OUT_MAX             5120
+#elif NET_NTB_OUT_NEED <= 6144
+#define NET_NTB_OUT_MAX             6144
+#elif NET_NTB_OUT_NEED <= 7168
+#define NET_NTB_OUT_MAX             7168
+#elif NET_NTB_OUT_NEED <= 8192
+#define NET_NTB_OUT_MAX             8192
+#else
+#define NET_NTB_OUT_MAX             9216
+#endif
+#endif
+#if NET_NTB_OUT_MAX < 2048 || NET_NTB_OUT_MAX > 32768 || (NET_NTB_OUT_MAX % 1024) || NET_NTB_OUT_MAX < NET_NTB_OUT_NEED
+#error "NET_NTB_OUT_MAX: 2048..32768, a 1 KiB multiple, >= the largest one-datagram NTB"
+#endif
+
+/* DMA (NET_NOTES.md "DMA heap": 176 KiB heap). The NCM OUT buffer is one NTB (dwNtbOutMaxSize); the NCM IN buffer
+ * is one IN NTB (16 KiB, the FPGA's GPIF block). The data pair keeps 16 KiB buffers (an FPGA image may still write
+ * 16 KiB blocks on the data thread); net2 only lowers their count. */
 #define NET_IN_BUF_SIZE             16384
+#define NET_OUT_BUF_SIZE            NET_NTB_OUT_MAX
+#define NET_DATA_BUF_SIZE           16384
+#if B200_NET2
+#ifndef NET_IN_BUF_COUNT
+#define NET_IN_BUF_COUNT            4
+#endif
+#ifndef NET_OUT_BUF_COUNT
+#define NET_OUT_BUF_COUNT           4
+#endif
+#ifndef NET2_DATA_BUFS
+#define NET2_DATA_BUFS              1                           /* per direction: the AUTO minimum */
+#endif
+#define NET_DATA_BUFS               NET2_DATA_BUFS
+#else
 #define NET_IN_BUF_COUNT            2
-#define NET_OUT_BUF_SIZE            2048
 #define NET_OUT_BUF_COUNT           2
+#define NET_DATA_BUFS               4                           /* g_config.dma_buffer_count (b200_main.c) */
+#endif
 
-/* B200_VREQ_GET_NET_INFO reply (little-endian, NET_INFO_LEN bytes; NET_NOTES.md "GET_NET_INFO") */
+/* Heap budget, checked at compile time (cyfxtx.c: 0x2C000 bytes, line 0 never handed out; every size here is a
+ * multiple of the 32-byte line): SDK EP0 2 x 512, data pair, notification 2 x 64, NCM IN, NCM OUT. */
+#define NET_HEAP_USABLE             (0x2C000L - 32)
+#define NET_HEAP_EP0                1024L
+#define NET_HEAP_DATA_PAIR          (2L * NET_DATA_BUFS * NET_DATA_BUF_SIZE)
+#define NET_HEAP_NOTIFY             128L
+#define NET_HEAP_NCM                (NET_IN_BUF_COUNT * NET_IN_BUF_SIZE * 1L + NET_OUT_BUF_COUNT * NET_OUT_BUF_SIZE * 1L)
+#define NET_HEAP_TOTAL              (NET_HEAP_EP0 + NET_HEAP_DATA_PAIR + NET_HEAP_NOTIFY + NET_HEAP_NCM)
+#if NET_HEAP_TOTAL > NET_HEAP_USABLE
+#error "DMA heap budget exceeded (NET_NOTES.md \"DMA heap\")"
+#endif
+
+/* B200_VREQ_GET_NET_INFO reply (little-endian, NET_INFO_LEN bytes; NET_NOTES.md "GET_NET_INFO"). Version 2 appends
+ * bytes 48..63; bytes 0..47 keep their version 1 meanings. */
 #define NET_INFO_MAGIC              0x544E474Du                 /* "MGNT" in memory order */
+#if B200_NET2
+#define NET_INFO_VERSION            2
+#define NET_INFO_LEN                64
+#else
 #define NET_INFO_VERSION            1
 #define NET_INFO_LEN                48
+#endif
 #define NET_FEATURE_NCM             (1u << 0)                   /* CDC-NCM function on the ctrl pair */
 #define NET_FEATURE_LAYOUT_B        (1u << 1)                   /* interfaces 3+4 (else 1+2) */
+#define NET_FEATURE_NET2            (1u << 2)                   /* net2: NCM-first DMA heap, bytes 48..63 present */
+#define NET_GENERATION              (B200_NET2 ? 2 : 1)         /* NET_INFO [48] on net2; the build-id string */
 
 /* carrier drop reasons (NET_INFO last_drop) */
 enum {
@@ -80,6 +160,10 @@ CyBool_t net_class_request(uint8_t bRequestType, uint8_t bRequest, uint16_t wVal
                            uint16_t wLength);   /* CyTrue if handled (answered or stalled) */
 CyBool_t net_vreq(uint8_t bRequest, uint16_t wValue, uint16_t wIndex, uint16_t wLength, uint8_t fx3_state);
 void net_tick(void);                            /* thread_main_app, every CHECK_POWER_STATE_SLEEP_TIME */
+#if B200_NET2
+void net_note_data_pair(uint16_t count, uint16_t size);  /* b200_fw_start: what the data pair got (NET_INFO [49], [60]) */
+extern const char net_build_id[];               /* "b200-net2 ..." in the image, for tools that classify a hex file */
+#endif
 
 #include "cyu3externcend.h"
 

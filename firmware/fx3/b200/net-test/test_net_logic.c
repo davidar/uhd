@@ -34,7 +34,8 @@ typedef struct {
 } chan_t;
 static chan_t ch[8];
 static long heap_free;                                  /* bytes left in the DMA buffer heap */
-static const long HEAP_AFTER_DATA_PAIR = 176 * 1024L - 1024 - 128 * 1024L;
+static const long HEAP_AFTER_DATA_PAIR = 176 * 1024L - 1024 - NET_HEAP_DATA_PAIR;    /* net: 128 KiB; net2: 32 KiB */
+#define NCM_BYTES   ((long)NET_IN_BUF_COUNT * NET_IN_BUF_SIZE + (long)NET_OUT_BUF_COUNT * NET_OUT_BUF_SIZE)
 
 static chan_t *find(CyU3PDmaChannel *h)
 {
@@ -179,12 +180,15 @@ static void info(uint8_t *out) { vreq(B200_VREQ_GET_NET_INFO, 0, 64, STATE_RUNNI
 int main(void)
 {
     uint8_t b[64];
-    int ok;
+    int ok, short_out;
     heap_free = HEAP_AFTER_DATA_PAIR;
     printf("layout %s: comm if %d, data if %d\n", NET_LAYOUT_B ? "B" : "A", NET_COMM_IF, NET_DATA_IF);
 
     /* --- configuration (SET_CONFIGURATION at SuperSpeed) --- */
     net_init();
+#if B200_NET2
+    net_note_data_pair(NET2_DATA_BUFS, 16384);                      /* b200_fw_start, before net_fw_start */
+#endif
     net_usb_reset();
     net_fw_start(CY_U3P_SUPER_SPEED);
     CHECK(NOTIF() && NOTIF()->running && NOTIF()->type == CY_U3P_DMA_TYPE_MANUAL_OUT && NOTIF()->prod == CY_U3P_CPU_SOCKET_PROD,
@@ -200,8 +204,10 @@ int main(void)
     CHECK(classreq(0xA1, 0x80, 0, NET_COMM_IF, 28) && ep0_in_len == 28, "GET_NTB_PARAMETERS answered");
     {
         static const uint8_t want[28] = { 28, 0, 1, 0, 0x00, 0x40, 0, 0, 4, 0, 2, 0, 4, 0, 0, 0,
-                                          0x00, 0x08, 0, 0, 4, 0, 2, 0, 4, 0, 1, 0 };
-        CHECK(memcmp(ep0_in, want, 28) == 0, "NTB parameters (IN 16384, OUT 2048, 4/2/4 both, 1 dgram)");
+                                          NET_NTB_OUT_MAX & 0xFF, NET_NTB_OUT_MAX >> 8, 0, 0, 4, 0, 2, 0, 4, 0, 1, 0 };
+        CHECK(memcmp(ep0_in, want, 28) == 0, "NTB parameters (IN 16384, OUT %d, 4/2/4 both, 1 dgram)",
+              NET_NTB_OUT_MAX);
+        CHECK(NET_NTB_OUT_MAX >= NET_MAX_SEGMENT + 12 + 16 + 6, "OUT NTB holds one %d-byte datagram", NET_MAX_SEGMENT);
     }
     CHECK(classreq(0xA1, 0x80, 0, NET_COMM_IF, 8) && ep0_in_len == 8, "GET_NTB_PARAMETERS short read");
     CHECK(!classreq(0xA1, 0x80, 0, NET_DATA_IF, 28), "class request to the data interface not ours");
@@ -211,7 +217,7 @@ int main(void)
     CHECK(classreq(0x21, 0x84, 1, NET_COMM_IF, 0) && ep0_stall == 1 && !ep0_ack, "SET_NTB_FORMAT 32 stalled");
     CHECK(classreq(0xA1, 0x83, 0, NET_COMM_IF, 2) && ep0_in_len == 2 && le16(ep0_in) == 0, "GET_NTB_FORMAT");
     CHECK(classreq(0xA1, 0x85, 0, NET_COMM_IF, 4) && ep0_in_len == 4 && le32(ep0_in) == 16384, "GET_NTB_INPUT_SIZE");
-    CHECK(classreq(0xA1, 0x87, 0, NET_COMM_IF, 2) && le16(ep0_in) == 1514, "GET_MAX_DATAGRAM_SIZE");
+    CHECK(classreq(0xA1, 0x87, 0, NET_COMM_IF, 2) && le16(ep0_in) == NET_MAX_SEGMENT, "GET_MAX_DATAGRAM_SIZE");
     CHECK(classreq(0x21, 0x43, 0x0C, NET_COMM_IF, 0) && ep0_ack == 1, "SET_ETHERNET_PACKET_FILTER acked");
     CHECK(classreq(0x21, 0x40, 0, NET_COMM_IF, 6) && ep0_stall == 1, "unsupported class request stalled");
 
@@ -224,11 +230,14 @@ int main(void)
           && eps[CTRL_ENDPOINT_PRODUCER].size == 1024 && eps[CTRL_ENDPOINT_PRODUCER].burst == USB3_PACKETS_PER_BURST
           && eps[CTRL_ENDPOINT_CONSUMER].type == CY_U3P_USB_EP_BULK, "alt 1: 0x04 / 0x88 bulk 1024 burst 8");
     CHECK(NCM_IN() && NCM_IN()->type == CY_U3P_DMA_TYPE_AUTO && NCM_IN()->cons == CONSUMER_CTRL_SOCKET
-          && NCM_IN()->size == 16384 && NCM_IN()->count == 2 && NCM_IN()->running, "IN: PIB3 -> CONS_8 AUTO 2 x 16 KiB running");
+          && NCM_IN()->size == 16384 && NCM_IN()->count == NET_IN_BUF_COUNT && NCM_IN()->running,
+          "IN: PIB3 -> CONS_8 AUTO %d x 16 KiB running", NET_IN_BUF_COUNT);
     CHECK(NCM_OUT() && NCM_OUT()->type == CY_U3P_DMA_TYPE_AUTO && NCM_OUT()->prod == PRODUCER_CTRL_SOCKET
-          && NCM_OUT()->size == 2048 && NCM_OUT()->count == 2, "OUT: PROD_4 -> PIB2 AUTO 2 x 2 KiB");
+          && NCM_OUT()->size == NET_NTB_OUT_MAX && NCM_OUT()->count == NET_OUT_BUF_COUNT,
+          "OUT: PROD_4 -> PIB2 AUTO %d x %d", NET_OUT_BUF_COUNT, NET_NTB_OUT_MAX);
     CHECK(!out_running(), "OUT held: carrier off");
-    CHECK(heap_free >= 0 && heap_free == HEAP_AFTER_DATA_PAIR - 128 - 32768 - 4096, "heap: %ld bytes left", heap_free);
+    CHECK(heap_free >= 0 && heap_free == HEAP_AFTER_DATA_PAIR - 128 - NCM_BYTES, "heap: %ld bytes left", heap_free);
+    CHECK(heap_free == NET_HEAP_USABLE + 32 - NET_HEAP_TOTAL, "heap left == the header's budget (%ld)", heap_free);
     printf("  DMA heap left with NCM up: %ld bytes\n", heap_free);
 
     /* --- carrier --- */
@@ -246,8 +255,21 @@ int main(void)
     info(b);
     CHECK(le32(b) == NET_INFO_MAGIC && le16(b + 4) == NET_INFO_VERSION && le16(b + 6) == NET_INFO_LEN
           && (le32(b + 8) & NET_FEATURE_NCM), "NET_INFO header");
-    CHECK(b[12] == 1 && b[13] == 1 && b[14] == 1 && b[15] == 1 && b[16] == 2 && b[17] == 2 && le32(b + 20) == 1,
-          "NET_INFO: carrier, alt, data up, OUT armed, 2/2 buffers, 1 enable");
+    CHECK(b[12] == 1 && b[13] == 1 && b[14] == 1 && b[15] == 1 && b[16] == NET_IN_BUF_COUNT
+          && b[17] == NET_OUT_BUF_COUNT && le32(b + 20) == 1,
+          "NET_INFO: carrier, alt, data up, OUT armed, %d/%d buffers, 1 enable", NET_IN_BUF_COUNT, NET_OUT_BUF_COUNT);
+    CHECK(ep0_in_len == NET_INFO_LEN, "NET_INFO length %d", ep0_in_len);
+#if B200_NET2
+    CHECK(le16(b + 4) == 2 && le16(b + 6) == 64 && (le32(b + 8) & NET_FEATURE_NET2), "net2: version 2, 64 bytes, feature bit 2");
+    CHECK(b[48] == 2 && b[49] == NET2_DATA_BUFS && le16(b + 50) == NET_MAX_SEGMENT && le32(b + 52) == NET_NTB_OUT_MAX
+          && le16(b + 56) == NET_OUT_BUF_SIZE && b[58] == NET_IN_BUF_COUNT && b[59] == NET_OUT_BUF_COUNT
+          && le16(b + 60) == 16384 && le16(b + 62) == NET_MAX_SEGMENT, "net2: NET_INFO bytes 48..63");
+    vreq(B200_VREQ_GET_NET_INFO, 0, 48, STATE_RUNNING);
+    CHECK(ep0_in_len == 48 && le32(ep0_in) == NET_INFO_MAGIC, "net2: a 48-byte request still gets the version 1 bytes");
+    CHECK(strncmp(net_build_id, "b200-net2 seg=", 14) == 0, "net2: build id \"%s\"", net_build_id);
+#else
+    CHECK(le16(b + 4) == 1 && le16(b + 6) == 48 && !(le32(b + 8) & 4), "net: version 1, 48 bytes, no net2 bit");
+#endif
 
     /* FPGA load drops it (0x02 / 0x55 handlers) */
     net_carrier_drop(NET_DROP_FPGA_LOAD);
@@ -319,16 +341,23 @@ int main(void)
     net_usb_reset(); net_fw_stop(); net_fw_start(CY_U3P_SUPER_SPEED);
     CHECK(!NCM_IN() && !NCM_OUT() && notif_state(NULL) == 0, "SETCONF: back to alt 0, carrier off");
 
-    /* heap short: IN falls back to one buffer */
+    /* heap short: IN (allocated first) falls back to one buffer; OUT gets what is left (all of its buffers when they
+     * are small, fewer with the 8192-byte segment's 9 KiB buffers) */
     net_fw_stop();
-    heap_free = HEAP_AFTER_DATA_PAIR - 20 * 1024;
+    {
+        int k = NET_OUT_BUF_COUNT;
+        while (k > 1 && 16384L + k * (long)NET_OUT_BUF_SIZE + 512 >= 32768) k--;
+        short_out = k;
+    }
+    heap_free = 128 + 16384 + (long)short_out * NET_OUT_BUF_SIZE + 512;
     net_fw_start(CY_U3P_HIGH_SPEED);
     net_setintf(NET_DATA_IF, 1);
-    CHECK(NCM_IN() && NCM_IN()->count == 1 && NCM_OUT() && NCM_OUT()->count == 2, "short heap: IN 1 x 16 KiB");
+    CHECK(NCM_IN() && NCM_IN()->count == 1 && NCM_OUT() && NCM_OUT()->count == (unsigned)short_out, "short heap: IN 1 x 16 KiB, OUT %d", short_out);
     CHECK(eps[CTRL_ENDPOINT_PRODUCER].size == 512 && eps[CTRL_ENDPOINT_PRODUCER].burst == 1, "HS: 512, burst 1");
     CHECK(le32(NOTIF()->q[0] + 8) == 480000000u, "HS speed notification");
     info(b);
-    CHECK(le32(b + 36) == 1 && b[16] == 1, "alloc_fail counted, in_bufs 1");
+    CHECK(le32(b + 36) == (uint32_t)(NET_IN_BUF_COUNT - 1 + NET_OUT_BUF_COUNT - short_out) && b[16] == 1 && b[17] == short_out,
+          "alloc_fail counted (%u), in_bufs 1, out_bufs %d", le32(b + 36), short_out);
     net_fw_stop();
     heap_free = 1000;
     net_fw_start(CY_U3P_SUPER_SPEED);
@@ -364,7 +393,7 @@ int main(void)
           "vendor host: carrier on at alt 0 acked, nothing to arm");
     net_setintf(NET_DATA_IF, 1);                                    /* a net-aware host selecting alt 1 later */
     CHECK(NCM_IN() && NCM_IN()->running && out_running(), "vendor host: alt 1 afterwards arms OUT with the carrier on");
-    CHECK(bad_ops == 0 && heap_free == HEAP_AFTER_DATA_PAIR - 128 - 32768 - 4096, "vendor host: heap %ld", heap_free);
+    CHECK(bad_ops == 0 && heap_free == HEAP_AFTER_DATA_PAIR - 128 - NCM_BYTES, "vendor host: heap %ld", heap_free);
 
     printf("%d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;

@@ -4,7 +4,7 @@ The net firmware is the B200 FX3 firmware with a USB CDC-NCM network function ad
 (EP 0x04 OUT / EP 0x88 IN, GPIF sockets 2 and 3), beside the unchanged sample data pair (EP 0x02 / EP 0x86). An FPGA
 image that frames Ethernet into NCM transfer blocks (NTBs) on GPIF thread 3 then appears to the host as a USB
 network interface, with no host driver beyond Linux's own `cdc_ncm`. It was written for an XC7K325T SDR built on the
-B210 design, whose FPGA image carries its control plane as IPv6/UDP over
+B210 design, whose FPGA image carries its control plane and sample streams as IPv6/UDP over
 that interface.
 
 Everything here is under `#if B200_NET`; the makefile sets `B200_NET=1` by default and `make B200_NET=0` builds the
@@ -49,11 +49,28 @@ several share a host.
 
 ## NTB parameters
 
-GET_NTB_PARAMETERS answers: 16-bit NTBs only; dwNtbInMaxSize 16384; dwNtbOutMaxSize 2048; divisor 4, remainder 2,
-alignment 4 in both directions; wNtbOutMaxDatagrams 1. One datagram per OUT NTB lets the FPGA treat one OUT buffer as
-one frame. Linux `cdc_ncm` then uses rx_max = 16384 and tx_max = 2048, and never sends SET_NTB_INPUT_SIZE at bind. At
-SuperSpeed an OUT NTB is at most 2048 bytes, one buffer, and is never padded; at high speed `cdc_ncm` pads NTBs over
-512 bytes to 2048. A 2048-byte NTB fills its buffer and commits without a short packet (`cdc_ncm` sends no ZLP).
+GET_NTB_PARAMETERS answers: 16-bit NTBs only; dwNtbInMaxSize 16384; divisor 4, remainder 2, alignment 4 in both
+directions; wNtbOutMaxDatagrams 1. One datagram per OUT NTB lets the FPGA treat one OUT buffer as one frame, so
+dwNtbOutMaxSize only has to hold the largest datagram.
+
+wMaxSegmentSize is the build option `NET_MAX_SEGMENT` (1514 to 8192, default 1514). dwNtbOutMaxSize follows it as the
+smallest 1 KiB multiple that holds one datagram plus the NTH16, the one-entry NDP16 and their alignment pads: 2048 for
+1514, 9216 for 8192 (`NET_NTB_OUT_MAX` overrides). GET/SET_MAX_DATAGRAM_SIZE use the same constant. The FPGA's NTB
+parser must accept NTBs and frames of the size chosen.
+
+What Linux `cdc_ncm` does with these values (from the kernel source):
+
+- rx_max = min(16384, dwNtbInMaxSize) = 16384, so SET_NTB_INPUT_SIZE is never sent at bind; only a root write to
+  `/sys/class/net/<if>/cdc_ncm/rx_max` sends it. tx_max is capped at dwNtbOutMaxSize.
+- It clamps wMaxSegmentSize to [1514, 8192] and, with bmNetworkCapabilities bit 3 set, reads GET_MAX_DATAGRAM_SIZE
+  and writes SET if they differ.
+- The MTU starts at 1500 and becomes min(mtu, max datagram - 14). A larger wMaxSegmentSize does not raise the default
+  MTU; it raises max_mtu, so the host can set an MTU up to wMaxSegmentSize - 14. With a raised MTU, dwNtbOutMaxSize
+  must grow with it or OUT datagrams over about 2000 bytes would not fit an NTB, which is why it follows
+  `NET_MAX_SEGMENT`.
+- At SuperSpeed an OUT NTB of the default build is at most 2048 bytes and never padded; at high speed `cdc_ncm` pads
+  NTBs over 512 bytes to dwNtbOutMaxSize. A full NTB fills its buffer and commits without a short packet
+  (`cdc_ncm` sends no ZLP).
 
 ## DMA heap
 
@@ -75,19 +92,27 @@ Consecutive blocks pack without a gap and line 0 is never handed out, so a block
 allocates from this heap here (one channel without buffers, one with 2 x 512 bytes): the debug module is never
 initialised and the device is not a USB host.
 
-| user | dma4 | net |
-|---|---|---|
-| SDK EP0 | 2 x 512 B | 2 x 512 B |
-| data OUT 0x02 -> PIB 0 (AUTO) | 4 x 16 KiB | 4 x 16 KiB |
-| data IN PIB 1 -> 0x86 (AUTO) | 4 x 16 KiB | 4 x 16 KiB |
-| control pair, 0x04 / 0x88 (AUTO) | 2 x 2 x 1 KiB | replaced by NCM |
-| NCM notification (MANUAL_OUT, CPU -> 0x83) | | 2 x 64 B |
-| NCM IN PIB 3 -> 0x88 (AUTO) | | **2 x 16 KiB** |
-| NCM OUT 0x04 -> PIB 2 (AUTO) | | 2 x 2 KiB |
-| total | 137216 B (133 KiB) | 169088 B |
-| free of 180192 | 42976 B | 11104 B |
+`B200_NET2=1` (the default) is for FPGA images that carry everything on the NCM pair: the heap goes to NCM and the
+data pair keeps the minimum. `B200_NET2=0` builds the first net firmware, which keeps dma4's data pair. All sizes
+are multiples of 32 bytes, so each block costs exactly its size. `b200_net.h` checks the total at compile time and
+the logic test models the same heap.
 
-So NCM IN gets 2 x 16 KiB; 3 would not fit beside dma4's data pair.
+| user | net (`B200_NET2=0`) | **net2 (default)** | `NET2_DATA_BUFS=2` | `NET_MAX_SEGMENT=8192` |
+|---|---|---|---|---|
+| SDK EP0 | 2 x 512 B | 2 x 512 B | 2 x 512 B | 2 x 512 B |
+| data OUT 0x02 -> PIB 0 | 4 x 16 KiB | **1 x 16 KiB** | 2 x 16 KiB | 1 x 16 KiB |
+| data IN PIB 1 -> 0x86 | 4 x 16 KiB | **1 x 16 KiB** | 2 x 16 KiB | 1 x 16 KiB |
+| NCM notification | 2 x 64 B | 2 x 64 B | 2 x 64 B | 2 x 64 B |
+| NCM IN PIB 3 -> 0x88 | 2 x 16 KiB | **4 x 16 KiB** | 4 x 16 KiB | 4 x 16 KiB |
+| NCM OUT 0x04 -> PIB 2 | 2 x 2 KiB | **4 x 2 KiB** | 4 x 2 KiB | 4 x 9 KiB |
+| total | 169088 B | **107648 B** | 140416 B | 136320 B |
+| free of 180192 | 11104 B | **72544 B** | 39776 B | 43872 B |
+
+- Data pair: one buffer per direction is the minimum for an AUTO channel. The buffers stay 16 KiB because an FPGA
+  image may still write 16 KiB blocks on the data thread, and a smaller IN buffer would overrun. Such an image keeps
+  working on net2 at lower stream throughput: GPIF fill and USB drain alternate on one buffer. The count is the
+  `dma_buffer_count` default, so B200_VREQ_SET_CONFIG can still change it.
+- NCM IN: 4 x 16 KiB, one IN NTB per buffer (16 KiB is the FPGA's GPIF block). NCM OUT: 4 buffers of one OUT NTB each.
 
 The NCM data channels are created on SET_INTERFACE alt 1 and destroyed on alt 0 and on CLEAR_FEATURE; they are always
 the last allocations, so a destroy and create cycle reuses the same hole. If allocation still fails (for example
@@ -109,14 +134,14 @@ values carry type bits 0x20, never 0x40, so they cannot collide). The vendor-onl
 Little-endian. No byte changes meaning between versions, so a host asking for fewer bytes reads exactly what it read
 from an older firmware. The magic 0x544E474D ("MGNT" in memory order) identifies the reply.
 
-Version 1 (48 bytes) is the whole reply of the first net firmware:
+Version 1, bytes 0..47 (the whole reply with `B200_NET2=0`):
 
 | bytes | content |
 |---|---|
 | 0 | u32 magic 0x544E474D |
 | 4 | u16 version |
 | 6 | u16 length |
-| 8 | u32 features: bit 0 NCM function, bit 1 layout B |
+| 8 | u32 features: bit 0 NCM function, bit 1 layout B, bit 2 net2 heap (bytes 48..63 present) |
 | 12 | carrier enabled |
 | 13 | data interface alt setting |
 | 14 | NCM data channels up |
@@ -131,6 +156,19 @@ Version 1 (48 bytes) is the whole reply of the first net firmware:
 | 36 | u32 DMA allocation failures |
 | 40 | u32 notifications committed |
 | 44 | u32 host NTB input size |
+
+Version 2 (64 bytes, net2) appends:
+
+| bytes | content |
+|---|---|
+| 48 | heap generation: 2 |
+| 49 | data-pair buffers per direction, as created |
+| 50 | u16 wMaxSegmentSize |
+| 52 | u32 dwNtbOutMaxSize |
+| 56 | u16 NCM OUT buffer size |
+| 58 / 59 | NCM IN / OUT buffers configured (16 / 17 say how many were allocated) |
+| 60 | u16 data-pair buffer size, as created |
+| 62 | u16 host max datagram size (SET_MAX_DATAGRAM_SIZE) |
 
 ## Carrier gating
 
@@ -188,8 +226,13 @@ variables:
 | `B200_NET` | 1 | 0 builds the vendor-only firmware (dma4) |
 | `NET_LAYOUT_B` | 1 | 0 builds layout A |
 | `NET_MAC_ADDR` | 02B210000001 | iMACAddress, 12 hex digits |
+| `B200_NET2` | 1 | 0 builds the first net firmware (dma4's data pair) |
+| `NET2_DATA_BUFS` | 1 | data-pair buffers per direction on net2 |
+| `NET_MAX_SEGMENT` | 1514 | wMaxSegmentSize (1514 to 8192) |
+| `NET_NTB_OUT_MAX` | from `NET_MAX_SEGMENT` | dwNtbOutMaxSize |
 
-A build with `B200_NET=0` reproduces dma4: the hex differs only in the lines that hold `__DATE__` and `__TIME__`.
+With `B200_NET2=1` the image contains the string "b200-net2 seg=... ntbout=... ncmin=... ncmout=... data=..." for
+tools that classify a hex file.
 
 ## Testing
 
@@ -208,7 +251,8 @@ A build with `B200_NET=0` reproduces dma4: the hex differs only in the lines tha
   iMACAddress format (`--mac` checks the value), and the data alt settings; the data pair's bytes against the dma4
   ELF, layout B's interfaces 0..2 byte for byte, and the device descriptor differing from dma4's only in the class
   bytes. `check` runs it on whichever firmware builds exist under `BUILDS` (default `OUT`): `b-dma4`, `b-netA`,
-  `b-netB`.
+  `b-netB`, `b-net2`, `b-net2d2` (`NET2_DATA_BUFS=2`) and `b-net2s8k` (`NET_MAX_SEGMENT=8192`); the net2
+  builds are also compared with layout B's descriptors (only wMaxSegmentSize may differ).
 
 ## Hardware status
 
@@ -219,9 +263,11 @@ NCM framing, on Linux with the stock `cdc_ncm`:
   working beside it. Board-to-host NTBs on GPIF thread 3 reach the host interface, and host-to-board datagrams
   reach the FPGA.
 - Sustained host-to-board traffic from about 1000 datagrams/s starves the main thread's watchdog clear and the chip
-  resets into the bootloader.
+  resets into the bootloader; the net2 heap does not change that.
 
 Not run on hardware:
 
 - Layout A, full-speed and high-speed operation.
+- `NET_MAX_SEGMENT=8192` with a host MTU above 1500 (the FPGA side must accept the larger NTBs first), and
+  `NET2_DATA_BUFS=2`.
 - The `NET_MAC_ADDR` option: checked offline only.

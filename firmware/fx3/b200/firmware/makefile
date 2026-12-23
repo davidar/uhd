@@ -25,6 +25,12 @@ SOURCE += $(MODULE).c b200_i2c.c b200_usb_descriptors.c ../common/common_helpers
 # NET_MAC_ADDR: the iMACAddress, 12 hex digits (default 02B210000001, a locally administered unicast address).
 B200_NET ?= 1
 NET_LAYOUT_B ?= 1
+# B200_NET2=1 (default; ../NET_NOTES.md "DMA heap"): NCM IN 4 x 16 KiB, NCM OUT 4 x one NTB, the data pair
+# NET2_DATA_BUFS x 16 KiB per direction. NET_MAX_SEGMENT (wMaxSegmentSize, 1514 to 8192, default 1514) sets
+# dwNtbOutMaxSize unless NET_NTB_OUT_MAX is given. B200_NET2=0 builds the first net firmware (dma4's data pair).
+B200_NET2 ?= 1
+NET2_DATA_BUFS ?= 1
+NET_MAX_SEGMENT ?= 1514
 ifeq ($(B200_NET),1)
 SOURCE += b200_net.c
 CCFLAGS += -DB200_NET=1 -DNET_LAYOUT_B=$(NET_LAYOUT_B)
@@ -33,6 +39,12 @@ ifneq ($(shell echo '$(NET_MAC_ADDR)' | grep -xE '[0-9A-Fa-f]{12}'),$(NET_MAC_AD
 $(error NET_MAC_ADDR must be 12 hex digits)
 endif
 CCFLAGS += "-DNET_MAC_CHARS=$(shell echo '$(NET_MAC_ADDR)' | tr a-f A-F | sed "s/./'&',/g; s/,$$//")"
+endif
+ifeq ($(B200_NET2),1)
+CCFLAGS += -DB200_NET2=1 -DNET2_DATA_BUFS=$(NET2_DATA_BUFS) -DNET_MAX_SEGMENT=$(NET_MAX_SEGMENT)
+ifdef NET_NTB_OUT_MAX
+CCFLAGS += -DNET_NTB_OUT_MAX=$(NET_NTB_OUT_MAX)
+endif
 endif
 endif
 

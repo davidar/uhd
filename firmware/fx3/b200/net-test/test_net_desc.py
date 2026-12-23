@@ -15,12 +15,16 @@ firmware):
   - the data pair (0x02 / 0x86): endpoint and SS companion bytes identical to dma4's, the vendor interface(s) that
     carry it, and what a host that claims the vendor interfaces 1..4 with auto-detach will meet.
 
-usage: test_net_desc.py NET_ELF DMA4_ELF [--layout A|B] [--mac HEX12]
+usage: test_net_desc.py NET_ELF DMA4_ELF [--layout A|B] [--max-segment N] [--mac HEX12] [--vs-net OTHER_NET_ELF]
+  --max-segment: the wMaxSegmentSize the build was made with (net2's NET_MAX_SEGMENT; default 1514)
   --mac: the iMACAddress the build was made with (NET_MAC_ADDR); without it only the format is checked
+  --vs-net: also compare every descriptor symbol (name containing "desc") byte for byte with another net ELF and list
+            the differences (net2 vs net: none expected unless --max-segment differs)
 """
 import struct, sys
 
 fails = 0
+MAX_SEGMENT = 1514
 def check(cond, msg):
     global fails
     if not cond:
@@ -37,6 +41,7 @@ class Elf:
         shentsize, shnum, shstrndx = struct.unpack_from("<HHH", b, 0x2E)
         self.sh = [struct.unpack_from("<IIIIIIIIII", b, shoff + i * shentsize) for i in range(shnum)]
         self.syms = {}
+        self.objects = set()                                # STT_OBJECT symbols (data, not code)
         for s in self.sh:
             if s[1] == 2:                                   # SHT_SYMTAB
                 strtab = self.sh[s[6]]
@@ -44,6 +49,7 @@ class Elf:
                     name, value, size, info, other, shndx = struct.unpack_from("<IIIBBH", b, s[4] + 16 * k)
                     end = b.index(b"\0", strtab[4] + name)
                     self.syms[b[strtab[4] + name:end].decode()] = (value, size)
+                    if info & 0xF == 1: self.objects.add(b[strtab[4] + name:end].decode())
 
     def data(self, name):
         value, size = self.syms[name]
@@ -128,7 +134,8 @@ def check_ncm(dev, ifs, iads, speed, comm, data, mac_index):
           (speed, uni[3], uni[4], comm, data))
     check(len(eth) == 13, "ethernet FD length")
     imac, stats, maxseg, nmc, npf = struct.unpack_from("<BIHHB", eth, 3)
-    check(imac == mac_index and maxseg == 1514 and nmc == 0 and stats == 0, "ethernet FD fields")
+    check(imac == mac_index and maxseg == MAX_SEGMENT and nmc == 0 and stats == 0,
+          "ethernet FD fields (wMaxSegmentSize %d, want %d)" % (maxseg, MAX_SEGMENT))
     check(len(ncm) == 6 and struct.unpack_from("<H", ncm, 3)[0] == 0x0100, "NCM FD version 1.00")
     check(ncm[5] == 0x09, "NCM caps 0x09 (packet filter + max datagram size; no CRC, no NetAddress, no 8-byte NTB input size)")
     (ep, comp), = c["eps"]
@@ -161,11 +168,16 @@ def dma4_endpoints(raw):
 
 
 def main(argv):
-    layout = "A"; mac_want = None
+    global MAX_SEGMENT
+    layout = "A"; vs = None; mac_want = None
     if "--mac" in argv:
         i = argv.index("--mac"); mac_want = argv[i + 1]; del argv[i:i + 2]
     if "--layout" in argv:
         i = argv.index("--layout"); layout = argv[i + 1].upper(); del argv[i:i + 2]
+    if "--max-segment" in argv:
+        i = argv.index("--max-segment"); MAX_SEGMENT = int(argv[i + 1]); del argv[i:i + 2]
+    if "--vs-net" in argv:
+        i = argv.index("--vs-net"); vs = argv[i + 1]; del argv[i:i + 2]
     net, dma4 = Elf(argv[1]), Elf(argv[2])
     comm, data = (1, 2) if layout == "A" else (3, 4)
 
@@ -231,6 +243,23 @@ def main(argv):
     print("  claim(1..4) with auto-detach: %s" % (
         "fails at interface %d (LIBUSB_ERROR_NOT_FOUND)" % missing[0] if missing else
         "succeeds and auto-detaches cdc_ncm from interfaces %s" % ncm_ifs))
+    if vs:
+        other = Elf(vs)
+        names = sorted(n for n in net.objects | other.objects if "desc" in n)
+        diffs = []
+        def get(elf, n):
+            try: return elf.data(n)
+            except KeyError: return None                    # absent, or a symbol without initialised data
+        names = [n for n in names if get(net, n) is not None or get(other, n) is not None]
+        for n in names:
+            a, b = get(net, n), get(other, n)
+            if a != b:
+                where = "only in one" if a is None or b is None else \
+                    "bytes %s" % [i for i in range(max(len(a), len(b))) if i >= len(a) or i >= len(b) or a[i] != b[i]]
+                diffs.append("%s: %s" % (n, where))
+        print("  descriptor symbols vs %s: %d compared, %d differ%s" % (vs, len(names), len(diffs),
+              "".join("\n    " + d for d in diffs)))
+        if MAX_SEGMENT == 1514: check(not diffs, "descriptors identical to the other net ELF")
     print("all descriptor checks passed (layout %s)" % layout if not fails else "%d FAILED" % fails)
     return 1 if fails else 0
 
