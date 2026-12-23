@@ -33,6 +33,9 @@
 #include "cyu3utils.h"
 #include "cyfxversion.h"
 #include "pib_regs.h"
+#if B200_NET
+#include "b200_net.h"
+#endif
 
 #define STATIC_SAVER static // Save stack space for variables in a non-re-entrant function (e.g. USB setup callback)
 
@@ -143,8 +146,10 @@
 static CyU3PDmaChannel data_cons_to_prod_chan_handle;
 static CyU3PDmaChannel data_prod_to_cons_chan_handle;
 
+#if !B200_NET
 static CyU3PDmaChannel ctrl_cons_to_prod_chan_handle;
 static CyU3PDmaChannel ctrl_prod_to_cons_chan_handle;
+#endif
 
 static CyU3PEvent g_event_usb_config;
 static CyU3PThread thread_main_app;
@@ -716,21 +721,27 @@ void b200_fw_stop(void) {
     /* Flush the endpoint memory */
     CyU3PUsbFlushEp(DATA_ENDPOINT_PRODUCER);
     CyU3PUsbFlushEp(DATA_ENDPOINT_CONSUMER);
+#if !B200_NET
     CyU3PUsbFlushEp(CTRL_ENDPOINT_PRODUCER);
     CyU3PUsbFlushEp(CTRL_ENDPOINT_CONSUMER);
+#endif
 
     /* Reset the DMA channels */
     // SDK 1.3 known issue #1 - probably not necessary since Destroy is next, but just in case
     CyU3PDmaChannelReset(&data_cons_to_prod_chan_handle);
     CyU3PDmaChannelReset(&data_prod_to_cons_chan_handle);
+#if !B200_NET
     CyU3PDmaChannelReset(&ctrl_cons_to_prod_chan_handle);
     CyU3PDmaChannelReset(&ctrl_prod_to_cons_chan_handle);
+#endif
 
     /* Destroy the DMA channels */
     CyU3PDmaChannelDestroy(&data_cons_to_prod_chan_handle);
     CyU3PDmaChannelDestroy(&data_prod_to_cons_chan_handle);
+#if !B200_NET
     CyU3PDmaChannelDestroy(&ctrl_cons_to_prod_chan_handle);
     CyU3PDmaChannelDestroy(&ctrl_prod_to_cons_chan_handle);
+#endif
 
     /* Disable endpoints. */
     CyU3PMemSet((uint8_t *) &usb_endpoint_config, 0, \
@@ -739,8 +750,13 @@ void b200_fw_stop(void) {
 
     CyU3PSetEpConfig(DATA_ENDPOINT_PRODUCER, &usb_endpoint_config);
     CyU3PSetEpConfig(DATA_ENDPOINT_CONSUMER, &usb_endpoint_config);
+#if B200_NET
+    /* the NCM function: notification endpoint, 0x04 / 0x88 and their channels */
+    net_fw_stop();
+#else
     CyU3PSetEpConfig(CTRL_ENDPOINT_PRODUCER, &usb_endpoint_config);
     CyU3PSetEpConfig(CTRL_ENDPOINT_CONSUMER, &usb_endpoint_config);
+#endif
 }
 
 
@@ -756,20 +772,29 @@ void reset_gpif(void) {
     /* Reset the DMA channels */
     CyU3PDmaChannelReset(&data_cons_to_prod_chan_handle);
     CyU3PDmaChannelReset(&data_prod_to_cons_chan_handle);
+#if !B200_NET
     CyU3PDmaChannelReset(&ctrl_cons_to_prod_chan_handle);
     CyU3PDmaChannelReset(&ctrl_prod_to_cons_chan_handle);
+#endif
 
     /* Reset the DMA transfers */
     CyU3PDmaChannelSetXfer(&data_cons_to_prod_chan_handle, DMA_SIZE_INFINITE);
     CyU3PDmaChannelSetXfer(&data_prod_to_cons_chan_handle, DMA_SIZE_INFINITE);
+#if !B200_NET
     CyU3PDmaChannelSetXfer(&ctrl_cons_to_prod_chan_handle, DMA_SIZE_INFINITE);
     CyU3PDmaChannelSetXfer(&ctrl_prod_to_cons_chan_handle, DMA_SIZE_INFINITE);
+#endif
 
     /* Flush the USB endpoints */
     CyU3PUsbFlushEp(DATA_ENDPOINT_PRODUCER);
     CyU3PUsbFlushEp(DATA_ENDPOINT_CONSUMER);
+#if B200_NET
+    /* NCM: carrier off, OUT held and emptied, IN emptied and restarted (never re-arms OUT) */
+    net_gpif_reset();
+#else
     CyU3PUsbFlushEp(CTRL_ENDPOINT_PRODUCER);
     CyU3PUsbFlushEp(CTRL_ENDPOINT_CONSUMER);
+#endif
 
     /* Load the GPIF configuration for Slave FIFO sync mode. */
     //CyU3PGpifLoad(&CyFxGpifConfig);
@@ -1345,6 +1370,11 @@ CY_U3P_DMA_CB_CONS_SUSP |   // For 'CyU3PDmaChannelSetSuspend' below
     CyU3PDmaChannelSetXfer(&data_prod_to_cons_chan_handle, DMA_SIZE_INFINITE);
 
 
+#if B200_NET
+    /* The ctrl pair belongs to the CDC-NCM function: only its notification endpoint exists until the host selects
+     * the data interface's alt 1 (net_setintf). */
+    net_fw_start(usb_speed);
+#else
     /*************************************************************************
      * Slave FIFO Control DMA Channel Configuration
      *************************************************************************/
@@ -1406,6 +1436,8 @@ CY_U3P_DMA_CB_CONS_SUSP |   // For 'CyU3PDmaChannelSetSuspend' below
     CyU3PDmaChannelSetXfer(&ctrl_cons_to_prod_chan_handle, DMA_SIZE_INFINITE);
     CyU3PDmaChannelSetXfer(&ctrl_prod_to_cons_chan_handle, DMA_SIZE_INFINITE);
 
+#endif // B200_NET
+
     //CyU3PUsbEnableEPPrefetch();	// To address USB_EVENT_EP_UNDERRUN on EP 0x86 (didn't fix it though)
 
     /* Update the application status flag. */
@@ -1424,6 +1456,9 @@ void event_usb_callback (CyU3PUsbEventType_t event_type, uint16_t event_data) {
     switch(event_type) {
         case CY_U3P_USB_EVENT_SETCONF:
             msg("USB_EVENT_SETCONF (#%d)", event_data); //evData provides the configuration number that is selected by the host.
+#if B200_NET
+            net_usb_reset();
+#endif
             if(g_app_running) {
                 b200_fw_stop();
             }
@@ -1437,6 +1472,9 @@ void event_usb_callback (CyU3PUsbEventType_t event_type, uint16_t event_data) {
                 msg("USB_EVENT_RESET");
             else
                 msg("USB_EVENT_DISCONNECT");
+#if B200_NET
+            net_usb_reset();
+#endif
             if(g_app_running) {
                 b200_fw_stop();
             }
@@ -1461,6 +1499,9 @@ void event_usb_callback (CyU3PUsbEventType_t event_type, uint16_t event_data) {
 
         case CY_U3P_USB_EVENT_SETINTF:
             msg("USB_EVENT_SETINTF");
+#if B200_NET
+            net_setintf((uint8_t)(event_data >> 8), (uint8_t)(event_data & 0xFF));   // wIndex LSB, wValue LSB
+#endif
             break;
 
         case CY_U3P_USB_EVENT_SET_SEL:
@@ -1637,6 +1678,11 @@ CyBool_t usb_setup_callback(uint32_t data0, uint32_t data1) {
                     msg("Clear DATA_ENDPOINT_CONSUMER");
                 }
 
+#if B200_NET
+                /* 0x04 / 0x88 / the notification endpoint: only the NCM channel concerned is reset */
+                if (net_clear_halt(wIndex))
+                    handled = CyTrue;
+#else
                 if(wIndex == CTRL_ENDPOINT_PRODUCER)  {
                     CyU3PDmaChannelReset(&ctrl_cons_to_prod_chan_handle);
                     CyU3PUsbFlushEp(CTRL_ENDPOINT_PRODUCER);
@@ -1662,9 +1708,16 @@ CyBool_t usb_setup_callback(uint32_t data0, uint32_t data1) {
 
                     msg("Clear CTRL_ENDPOINT_CONSUMER");
                 }
+#endif // B200_NET
             }
         }
     }
+#if B200_NET
+    /* CDC-NCM class requests to the communication interface */
+    else if (bType == CY_U3P_USB_CLASS_RQT) {
+        handled = net_class_request(bRequestType, bRequest, wValue, wIndex, wLength);
+    }
+#endif
     /* This must be & and not == so that we catch VREQs that are both 'IN' and
      * 'OUT' in direction. */
     else if(bRequestType & CY_U3P_USB_VENDOR_RQT) {
@@ -1675,6 +1728,9 @@ CyBool_t usb_setup_callback(uint32_t data0, uint32_t data1) {
         switch(bRequest) {
             case B200_VREQ_BITSTREAM_START: {
                 CyU3PUsbGetEP0Data(1, g_vendor_req_buffer, &read_count);
+#if B200_NET
+                net_carrier_drop(NET_DROP_FPGA_LOAD);
+#endif
 
                 g_fpga_programming_write_count = 0;
 
@@ -1713,6 +1769,9 @@ CyBool_t usb_setup_callback(uint32_t data0, uint32_t data1) {
 
             case B200_VREQ_FPGA_CONFIG: {
                 CyU3PUsbGetEP0Data(1, g_vendor_req_buffer, &read_count);
+#if B200_NET
+                net_carrier_drop(NET_DROP_FPGA_LOAD);   // before the FPGA thread tears GPIF down
+#endif
 
                 CyU3PEventSet(&g_event_usb_config, EVENT_FPGA_CONFIG, CYU3P_EVENT_OR);
                 break;
@@ -2027,6 +2086,14 @@ CyBool_t usb_setup_callback(uint32_t data0, uint32_t data1) {
                 break;
             }
 
+#if B200_NET
+            case B200_VREQ_GET_NET_INFO:
+            case B200_VREQ_SET_NET_CARRIER: {
+                handled = net_vreq(bRequest, wValue, wIndex, wLength, g_fx3_state);
+                break;
+            }
+#endif
+
             default:
                 msg("! Unknown VREQ %02X", (uint32_t)bRequest);
                 handled = CyFalse;
@@ -2260,6 +2327,21 @@ void b200_usb_init(void) {
     const uint16_t vid = get_vid(&eeprom_read);
     const uint16_t pid = get_pid(&eeprom_read);
 
+#if B200_NET
+    /* the vendor firmware's device descriptors with class EF/02/01 (b200_net.c: Linux binds no class driver to an
+     * interface of a vendor-class device) */
+    uint8_t *usb2_dev_desc = net_usb2_dev_desc, *usb3_dev_desc = net_usb3_dev_desc;
+
+    usb2_dev_desc[8]  = vid & 0xFF;
+    usb2_dev_desc[9]  = vid >> 8;
+    usb2_dev_desc[10] = pid & 0xFF;
+    usb2_dev_desc[11] = pid >> 8;
+
+    usb3_dev_desc[8]  = vid & 0xFF;
+    usb3_dev_desc[9]  = vid >> 8;
+    usb3_dev_desc[10] = pid & 0xFF;
+    usb3_dev_desc[11] = pid >> 8;
+#else
     common_usb2_dev_desc[8]  = vid & 0xFF;
     common_usb2_dev_desc[9]  = vid >> 8;
     common_usb2_dev_desc[10] = pid & 0xFF;
@@ -2269,6 +2351,7 @@ void b200_usb_init(void) {
     common_usb3_dev_desc[9]  = vid >> 8;
     common_usb3_dev_desc[10] = pid & 0xFF;
     common_usb3_dev_desc[11] = pid >> 8;
+#endif
 
     const uint8_t *mfr_string = get_manufacturer_string_descriptor(vid);
     const uint8_t *product_string = get_product_string_descriptor(pid);
@@ -2278,6 +2361,18 @@ void b200_usb_init(void) {
     * function calls for each USB speed: FS, HS, SS. */
 
     /* Device descriptors */
+#if B200_NET
+    CyU3PUsbSetDesc(CY_U3P_USB_SET_HS_DEVICE_DESCR, 0,
+        (uint8_t *)usb2_dev_desc);
+
+    CyU3PUsbSetDesc(CY_U3P_USB_SET_SS_DEVICE_DESCR, 0,
+        (uint8_t *)usb3_dev_desc);
+
+    /* Device qualifier (class EF/02/01), the composite configurations and the iMACAddress string */
+    CyU3PUsbSetDesc(CY_U3P_USB_SET_DEVQUAL_DESCR, 0,
+        (uint8_t *)net_dev_qual_desc());
+    net_set_descriptors();
+#else
     CyU3PUsbSetDesc(CY_U3P_USB_SET_HS_DEVICE_DESCR, 0,
         (uint8_t *)common_usb2_dev_desc);
 
@@ -2297,6 +2392,7 @@ void b200_usb_init(void) {
 
     CyU3PUsbSetDesc(CY_U3P_USB_SET_SS_CONFIG_DESCR, 0,
         (uint8_t *)b200_usb_ss_config_desc);
+#endif
 
     /* BOS Descriptor */
     CyU3PUsbSetDesc(CY_U3P_USB_SET_SS_BOS_DESCR, 0,
@@ -2565,6 +2661,9 @@ void thread_main_app_entry(uint32_t input) {
     for(;;) {
         CyU3PSysWatchDogClear();
         CyU3PThreadSleep(CHECK_POWER_STATE_SLEEP_TIME);
+#if B200_NET
+        net_tick();
+#endif
 #ifdef PREVENT_LOW_POWER_MODE
         /* Once data transfer has started, we keep trying to get the USB
          * link to stay in U0. If this is done
@@ -2998,6 +3097,10 @@ void CyFxApplicationDefine(void) {
     /* Set the FX3 compatibility number. */
     compat_num[0] = FX3_COMPAT_MAJOR;
     compat_num[1] = FX3_COMPAT_MINOR;
+
+#if B200_NET
+    net_init();
+#endif
 
     /* Initialize the USB system. */
     b200_usb_init();

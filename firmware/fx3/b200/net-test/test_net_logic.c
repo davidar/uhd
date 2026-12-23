@@ -1,0 +1,371 @@
+/* Host-side test of b200_net.c (the real source, compiled for x86 against the FX3 SDK headers) with the SDK calls it
+ * makes replaced by a model: DMA channels (created / running / reset count / committed notification buffers, a
+ * buffer heap of the size NET_NOTES.md "DMA heap" computes), endpoint configs, EP0 (sent data, stall, ack). Checks the
+ * class request bytes, carrier gating (OUT channel never running without the carrier), which
+ * channels SET_INTERFACE / CLEAR_FEATURE / FPGA load / GPIF reset touch, the notification sequence, and the DMA
+ * re-init path. It cannot show what the FX3 hardware does with these calls (NET_NOTES.md "Hardware status").
+ *
+ * build + run: make -C net-test check FX3FWROOT=<FX3 SDK firmware dir>
+ */
+#include <stdio.h>
+#include <string.h>
+#include <stdarg.h>
+#include <stdlib.h>
+
+#include "cyu3system.h"
+#include "cyu3os.h"
+#include "cyu3dma.h"
+#include "cyu3error.h"
+#include "cyu3usb.h"
+#include "cyu3utils.h"
+#include "b200_const.h"
+#include "b200_net.h"
+
+static int fails, checks;
+#define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+/* ---- model ---------------------------------------------------------------------------------------------------- */
+typedef struct {
+    CyU3PDmaChannel *h;
+    int created, running, resets, type, prod, cons;
+    unsigned size, count;
+    uint8_t q[8][64]; uint16_t qlen[8]; int nq;         /* committed, not yet consumed (CPU-produced channels) */
+    uint8_t scratch[64];
+} chan_t;
+static chan_t ch[8];
+static long heap_free;                                  /* bytes left in the DMA buffer heap */
+static const long HEAP_AFTER_DATA_PAIR = 176 * 1024L - 1024 - 128 * 1024L;
+
+static chan_t *find(CyU3PDmaChannel *h)
+{
+    int i;
+    for (i = 0; i < 8; i++) if (ch[i].h == h) return &ch[i];
+    for (i = 0; i < 8; i++) if (!ch[i].h) { ch[i].h = h; return &ch[i]; }
+    abort();
+}
+static int bad_ops;                                     /* DMA calls on a channel that does not exist */
+static long lines(unsigned size) { return size <= 32 ? 64 : (long)((size + 31) / 32) * 32; }
+
+CyU3PReturnStatus_t CyU3PDmaChannelCreate(CyU3PDmaChannel *h, CyU3PDmaType_t type, CyU3PDmaChannelConfig_t *c)
+{
+    chan_t *m = find(h);
+    long need = lines(c->size) * c->count;
+    if (m->created) { printf("model: channel created twice\n"); fails++; }
+    if (need > heap_free) return CY_U3P_ERROR_MEMORY_ERROR;
+    heap_free -= need;
+    memset(m, 0, sizeof *m); m->h = h;
+    m->created = 1; m->type = type; m->prod = c->prodSckId; m->cons = c->consSckId; m->size = c->size; m->count = c->count;
+    return CY_U3P_SUCCESS;
+}
+CyU3PReturnStatus_t CyU3PDmaChannelDestroy(CyU3PDmaChannel *h)
+{
+    chan_t *m = find(h);
+    if (!m->created) { bad_ops++; return CY_U3P_ERROR_NOT_CONFIGURED; }
+    heap_free += lines(m->size) * m->count;
+    m->created = 0; m->running = 0; m->nq = 0;
+    return CY_U3P_SUCCESS;
+}
+CyU3PReturnStatus_t CyU3PDmaChannelReset(CyU3PDmaChannel *h)
+{
+    chan_t *m = find(h);
+    if (!m->created) { bad_ops++; return CY_U3P_ERROR_NOT_CONFIGURED; }
+    m->running = 0; m->resets++; m->nq = 0;
+    return CY_U3P_SUCCESS;
+}
+CyU3PReturnStatus_t CyU3PDmaChannelSetXfer(CyU3PDmaChannel *h, uint32_t count)
+{
+    chan_t *m = find(h);
+    (void)count;
+    if (!m->created) { bad_ops++; return CY_U3P_ERROR_NOT_CONFIGURED; }
+    m->running = 1;
+    return CY_U3P_SUCCESS;
+}
+CyU3PReturnStatus_t CyU3PDmaChannelGetBuffer(CyU3PDmaChannel *h, CyU3PDmaBuffer_t *b, uint32_t wait)
+{
+    chan_t *m = find(h);
+    (void)wait;
+    if (!m->created || !m->running || m->nq >= (int)m->count) return CY_U3P_ERROR_TIMEOUT;
+    memset(m->scratch, 0xEE, sizeof m->scratch);
+    b->buffer = m->scratch; b->size = (uint16_t)m->size; b->count = 0; b->status = 0;
+    return CY_U3P_SUCCESS;
+}
+CyU3PReturnStatus_t CyU3PDmaChannelCommitBuffer(CyU3PDmaChannel *h, uint16_t count, uint16_t st)
+{
+    chan_t *m = find(h);
+    (void)st;
+    if (!m->created || !m->running || m->nq >= 8) return CY_U3P_ERROR_INVALID_SEQUENCE;
+    memcpy(m->q[m->nq], m->scratch, count); m->qlen[m->nq] = count; m->nq++;
+    return CY_U3P_SUCCESS;
+}
+
+typedef struct { int enabled, type, size, burst, flushes, resets; } ep_t;
+static ep_t eps[256];
+CyU3PReturnStatus_t CyU3PSetEpConfig(uint8_t ep, CyU3PEpConfig_t *c)
+{
+    eps[ep].enabled = c->enable; eps[ep].type = c->epType; eps[ep].size = c->pcktSize; eps[ep].burst = c->burstLen;
+    return CY_U3P_SUCCESS;
+}
+CyU3PReturnStatus_t CyU3PUsbFlushEp(uint8_t ep) { eps[ep].flushes++; return CY_U3P_SUCCESS; }
+CyU3PReturnStatus_t CyU3PUsbResetEp(uint8_t ep) { eps[ep].resets++; return CY_U3P_SUCCESS; }
+
+static uint8_t ep0_in[256]; static int ep0_in_len, ep0_stall, ep0_ack, ep0_cleared[256];
+static uint8_t ep0_out[64]; static int ep0_out_len;
+CyU3PReturnStatus_t CyU3PUsbStall(uint8_t ep, CyBool_t stall, CyBool_t toggle)
+{
+    (void)toggle;
+    if (ep == 0 || ep == 0x80) { if (stall) ep0_stall++; }
+    else if (!stall) ep0_cleared[ep]++;
+    return CY_U3P_SUCCESS;
+}
+void CyU3PUsbAckSetup(void) { ep0_ack++; }
+CyU3PReturnStatus_t CyU3PUsbSendEP0Data(uint16_t n, uint8_t *b) { memcpy(ep0_in, b, n); ep0_in_len = n; return CY_U3P_SUCCESS; }
+CyU3PReturnStatus_t CyU3PUsbGetEP0Data(uint16_t n, uint8_t *b, uint16_t *rd)
+{
+    int k = n < ep0_out_len ? n : ep0_out_len;
+    memcpy(b, ep0_out, k); if (rd) *rd = (uint16_t)k;
+    return CY_U3P_SUCCESS;
+}
+CyU3PReturnStatus_t CyU3PUsbSetDesc(CyU3PUSBSetDescType_t t, uint8_t i, uint8_t *d) { (void)t; (void)i; (void)d; return CY_U3P_SUCCESS; }
+void CyU3PMemSet(uint8_t *p, uint8_t v, uint32_t n) { memset(p, v, n); }
+void CyU3PMemCopy(uint8_t *d, uint8_t *s, uint32_t n) { memmove(d, s, n); }
+static int lock_depth;
+/* CyU3PMutex* are macros onto ThreadX's error-checking entry points */
+UINT _txe_mutex_create(TX_MUTEX *m, CHAR *n, UINT i, UINT size) { (void)m; (void)n; (void)i; (void)size; return 0; }
+UINT _txe_mutex_get(TX_MUTEX *m, ULONG w) { (void)m; (void)w; if (lock_depth++) { printf("model: recursive lock\n"); fails++; } return 0; }
+UINT _txe_mutex_put(TX_MUTEX *m) { (void)m; if (--lock_depth) { printf("model: unbalanced unlock\n"); fails++; } return 0; }
+void msg(const char *s, ...) { (void)s; }
+
+/* ---- helpers -------------------------------------------------------------------------------------------------- */
+static chan_t *chan_by_cons(int cons) { int i; for (i = 0; i < 8; i++) if (ch[i].h && ch[i].created && ch[i].cons == cons) return &ch[i]; return NULL; }
+static chan_t *chan_by_prod(int prod) { int i; for (i = 0; i < 8; i++) if (ch[i].h && ch[i].created && ch[i].prod == prod) return &ch[i]; return NULL; }
+#define NCM_IN()    chan_by_prod(CTRL_RESP_PPORT_SOCKET)
+#define NCM_OUT()   chan_by_cons(CTRL_COMM_PPORT_SOCKET)
+#define NOTIF()     chan_by_cons(NET_NOTIFY_SOCKET)
+static int out_running(void) { chan_t *c = NCM_OUT(); return c && c->running; }
+static void ep0_clear(void) { ep0_in_len = 0; ep0_stall = 0; ep0_ack = 0; }
+static uint16_t le16(const uint8_t *p) { return p[0] | p[1] << 8; }
+static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+
+static int classreq(uint8_t type, uint8_t req, uint16_t val, uint16_t idx, uint16_t len)
+{
+    ep0_clear();
+    return net_class_request(type, req, val, idx, len);
+}
+static int vreq(uint8_t req, uint16_t val, uint16_t len, uint8_t state)
+{
+    ep0_clear();
+    return net_vreq(req, val, 0, len, state);
+}
+/* notifications queued on the interrupt endpoint: returns the NETWORK_CONNECTION value of the last pair (-1 none) */
+static int notif_state(int *pairs_ok)
+{
+    chan_t *n = NOTIF();
+    int i, last = -1, ok = 1;
+    if (!n) { if (pairs_ok) *pairs_ok = 0; return -1; }
+    for (i = 0; i < n->nq; i++) {
+        uint8_t *p = n->q[i];
+        if (p[0] != 0xA1 || le16(p + 4) != NET_COMM_IF) ok = 0;
+        if (p[1] == 0x2A) { if (n->qlen[i] != 16 || le16(p + 6) != 8) ok = 0; }
+        else if (p[1] == 0x00) { if (n->qlen[i] != 8 || le16(p + 6) != 0) ok = 0; last = le16(p + 2); }
+        else ok = 0;
+    }
+    if (n->nq && n->q[0][1] != 0x2A) ok = 0;             /* speed first */
+    if (pairs_ok) *pairs_ok = ok;
+    return last;
+}
+static void host_polls(void) { chan_t *n = NOTIF(); if (n) n->nq = 0; }
+static void info(uint8_t *out) { vreq(B200_VREQ_GET_NET_INFO, 0, 64, STATE_RUNNING); memcpy(out, ep0_in, NET_INFO_LEN); }
+
+int main(void)
+{
+    uint8_t b[64];
+    int ok;
+    heap_free = HEAP_AFTER_DATA_PAIR;
+    printf("layout %s: comm if %d, data if %d\n", NET_LAYOUT_B ? "B" : "A", NET_COMM_IF, NET_DATA_IF);
+
+    /* --- configuration (SET_CONFIGURATION at SuperSpeed) --- */
+    net_init();
+    net_usb_reset();
+    net_fw_start(CY_U3P_SUPER_SPEED);
+    CHECK(NOTIF() && NOTIF()->running && NOTIF()->type == CY_U3P_DMA_TYPE_MANUAL_OUT && NOTIF()->prod == CY_U3P_CPU_SOCKET_PROD,
+          "notification channel CPU -> CONS_3 running");
+    CHECK(eps[NET_NOTIFY_ENDPOINT].enabled && eps[NET_NOTIFY_ENDPOINT].type == CY_U3P_USB_EP_INTR && eps[NET_NOTIFY_ENDPOINT].size == 16,
+          "interrupt endpoint 0x83 16 bytes");
+    CHECK(!eps[CTRL_ENDPOINT_PRODUCER].enabled && !eps[CTRL_ENDPOINT_CONSUMER].enabled && !NCM_IN() && !NCM_OUT(),
+          "0x04 / 0x88 disabled and no channels until alt 1");
+    CHECK(notif_state(&ok) == 0 && ok && NOTIF()->nq == 2, "speed + disconnected queued (%d)", NOTIF()->nq);
+    CHECK(le32(NOTIF()->q[0] + 8) == 4000000000u && le32(NOTIF()->q[0] + 12) == 4000000000u, "SS speed 4 Gb/s");
+
+    /* --- class requests --- */
+    CHECK(classreq(0xA1, 0x80, 0, NET_COMM_IF, 28) && ep0_in_len == 28, "GET_NTB_PARAMETERS answered");
+    {
+        static const uint8_t want[28] = { 28, 0, 1, 0, 0x00, 0x40, 0, 0, 4, 0, 2, 0, 4, 0, 0, 0,
+                                          0x00, 0x08, 0, 0, 4, 0, 2, 0, 4, 0, 1, 0 };
+        CHECK(memcmp(ep0_in, want, 28) == 0, "NTB parameters (IN 16384, OUT 2048, 4/2/4 both, 1 dgram)");
+    }
+    CHECK(classreq(0xA1, 0x80, 0, NET_COMM_IF, 8) && ep0_in_len == 8, "GET_NTB_PARAMETERS short read");
+    CHECK(!classreq(0xA1, 0x80, 0, NET_DATA_IF, 28), "class request to the data interface not ours");
+    CHECK(!classreq(0xA1, 0x80, 0, 0, 28) || NET_COMM_IF == 0, "class request to interface 0 not ours");
+    CHECK(!classreq(0xC1, 0x80, 0, NET_COMM_IF, 28), "vendor type not a class request");
+    CHECK(classreq(0x21, 0x84, 0, NET_COMM_IF, 0) && ep0_ack == 1 && !ep0_stall, "SET_NTB_FORMAT 16");
+    CHECK(classreq(0x21, 0x84, 1, NET_COMM_IF, 0) && ep0_stall == 1 && !ep0_ack, "SET_NTB_FORMAT 32 stalled");
+    CHECK(classreq(0xA1, 0x83, 0, NET_COMM_IF, 2) && ep0_in_len == 2 && le16(ep0_in) == 0, "GET_NTB_FORMAT");
+    CHECK(classreq(0xA1, 0x85, 0, NET_COMM_IF, 4) && ep0_in_len == 4 && le32(ep0_in) == 16384, "GET_NTB_INPUT_SIZE");
+    CHECK(classreq(0xA1, 0x87, 0, NET_COMM_IF, 2) && le16(ep0_in) == 1514, "GET_MAX_DATAGRAM_SIZE");
+    CHECK(classreq(0x21, 0x43, 0x0C, NET_COMM_IF, 0) && ep0_ack == 1, "SET_ETHERNET_PACKET_FILTER acked");
+    CHECK(classreq(0x21, 0x40, 0, NET_COMM_IF, 6) && ep0_stall == 1, "unsupported class request stalled");
+
+    /* --- SET_INTERFACE --- */
+    net_setintf(0, 0); net_setintf(1, 0);
+    if (NET_LAYOUT_B) net_setintf(2, 0);
+    CHECK(!NCM_IN() && !NCM_OUT(), "SET_INTERFACE on other interfaces ignored");
+    net_setintf(NET_DATA_IF, 1);
+    CHECK(eps[CTRL_ENDPOINT_PRODUCER].enabled && eps[CTRL_ENDPOINT_CONSUMER].enabled
+          && eps[CTRL_ENDPOINT_PRODUCER].size == 1024 && eps[CTRL_ENDPOINT_PRODUCER].burst == USB3_PACKETS_PER_BURST
+          && eps[CTRL_ENDPOINT_CONSUMER].type == CY_U3P_USB_EP_BULK, "alt 1: 0x04 / 0x88 bulk 1024 burst 8");
+    CHECK(NCM_IN() && NCM_IN()->type == CY_U3P_DMA_TYPE_AUTO && NCM_IN()->cons == CONSUMER_CTRL_SOCKET
+          && NCM_IN()->size == 16384 && NCM_IN()->count == 2 && NCM_IN()->running, "IN: PIB3 -> CONS_8 AUTO 2 x 16 KiB running");
+    CHECK(NCM_OUT() && NCM_OUT()->type == CY_U3P_DMA_TYPE_AUTO && NCM_OUT()->prod == PRODUCER_CTRL_SOCKET
+          && NCM_OUT()->size == 2048 && NCM_OUT()->count == 2, "OUT: PROD_4 -> PIB2 AUTO 2 x 2 KiB");
+    CHECK(!out_running(), "OUT held: carrier off");
+    CHECK(heap_free >= 0 && heap_free == HEAP_AFTER_DATA_PAIR - 128 - 32768 - 4096, "heap: %ld bytes left", heap_free);
+    printf("  DMA heap left with NCM up: %ld bytes\n", heap_free);
+
+    /* --- carrier --- */
+    CHECK(vreq(B200_VREQ_SET_NET_CARRIER, 1, 0, STATE_FPGA_READY) && ep0_stall == 1 && !out_running(),
+          "carrier refused while the FPGA is not running");
+    CHECK(vreq(B200_VREQ_SET_NET_CARRIER, 2, 0, STATE_RUNNING) && ep0_stall == 1 && !out_running(), "wValue 2 stalled");
+    CHECK(vreq(B200_VREQ_SET_NET_CARRIER, 1, 1, STATE_RUNNING) && ep0_stall == 1 && !out_running(), "data stage stalled");
+    host_polls();
+    {
+        int in_resets = NCM_IN()->resets;
+        CHECK(vreq(B200_VREQ_SET_NET_CARRIER, 1, 0, STATE_RUNNING) && ep0_ack == 1 && !ep0_stall, "carrier on acked");
+        CHECK(out_running() && NCM_IN()->running && NCM_IN()->resets == in_resets + 1, "OUT armed, IN emptied and running");
+    }
+    CHECK(notif_state(&ok) == 1 && ok && NOTIF()->nq == 2, "speed + connected queued");
+    info(b);
+    CHECK(le32(b) == NET_INFO_MAGIC && le16(b + 4) == NET_INFO_VERSION && le16(b + 6) == NET_INFO_LEN
+          && (le32(b + 8) & NET_FEATURE_NCM), "NET_INFO header");
+    CHECK(b[12] == 1 && b[13] == 1 && b[14] == 1 && b[15] == 1 && b[16] == 2 && b[17] == 2 && le32(b + 20) == 1,
+          "NET_INFO: carrier, alt, data up, OUT armed, 2/2 buffers, 1 enable");
+
+    /* FPGA load drops it (0x02 / 0x55 handlers) */
+    net_carrier_drop(NET_DROP_FPGA_LOAD);
+    CHECK(!out_running() && NCM_IN()->running, "FPGA load: OUT held, IN restarted");
+    CHECK(notif_state(&ok) == 0 && ok && NOTIF()->nq == 2, "connected discarded, disconnected queued (%d)", NOTIF()->nq);
+    info(b);
+    CHECK(b[12] == 0 && b[15] == 0 && b[18] == NET_DROP_FPGA_LOAD && le32(b + 24) == 1, "NET_INFO after drop");
+
+    /* CLEAR_FEATURE */
+    CHECK(!net_clear_halt(DATA_ENDPOINT_PRODUCER) && !net_clear_halt(DATA_ENDPOINT_CONSUMER), "0x02 / 0x86 not NCM's");
+    ep0_clear();
+    CHECK(net_clear_halt(CTRL_ENDPOINT_PRODUCER) && ep0_ack == 1 && ep0_cleared[CTRL_ENDPOINT_PRODUCER] == 1,
+          "CLEAR_FEATURE 0x04 handled");
+    CHECK(!out_running(), "CLEAR_FEATURE 0x04 does not arm OUT without the carrier");
+    {
+        int r = NCM_IN()->resets;
+        CHECK(net_clear_halt(CTRL_ENDPOINT_CONSUMER) && NCM_IN()->resets == r + 1 && NCM_IN()->running, "CLEAR_FEATURE 0x88");
+    }
+    vreq(B200_VREQ_SET_NET_CARRIER, 1, 0, STATE_RUNNING);
+    CHECK(out_running(), "carrier on again");
+    CHECK(net_clear_halt(CTRL_ENDPOINT_PRODUCER) && out_running(), "CLEAR_FEATURE 0x04 re-arms with the carrier on");
+
+    /* GPIF reset */
+    net_gpif_reset();
+    CHECK(!out_running() && NCM_IN()->running && notif_state(NULL) == 0, "GPIF reset: carrier off, OUT held");
+
+    /* host drops it */
+    vreq(B200_VREQ_SET_NET_CARRIER, 1, 0, STATE_RUNNING);
+    CHECK(vreq(B200_VREQ_SET_NET_CARRIER, 0, 0, STATE_RUNNING) && ep0_ack == 1 && !out_running(), "host carrier off");
+
+    /* SET_NTB_INPUT_SIZE */
+    vreq(B200_VREQ_SET_NET_CARRIER, 1, 0, STATE_RUNNING);
+    memcpy(ep0_out, "\x00\x40\x00\x00", 4); ep0_out_len = 4;
+    CHECK(classreq(0x21, 0x86, 0, NET_COMM_IF, 4) && !ep0_stall && out_running(), "SET_NTB_INPUT_SIZE 16384 accepted");
+    memcpy(ep0_out, "\x00\x20\x00\x00", 4);
+    CHECK(classreq(0x21, 0x86, 0, NET_COMM_IF, 4) && !out_running() && notif_state(NULL) == 0, "8192: carrier dropped");
+    CHECK(vreq(B200_VREQ_SET_NET_CARRIER, 1, 0, STATE_RUNNING) && ep0_stall == 1 && !out_running(), "carrier refused at 8192");
+    CHECK(classreq(0xA1, 0x85, 0, NET_COMM_IF, 4) && le32(ep0_in) == 8192, "GET_NTB_INPUT_SIZE reports the host's value");
+    CHECK(classreq(0x21, 0x86, 0, NET_COMM_IF, 2) && ep0_stall == 1, "SET_NTB_INPUT_SIZE length 2 stalled");
+    memcpy(ep0_out, "\x00\x40\x00\x00\x00\x00\x00\x00", 8); ep0_out_len = 8;
+    CHECK(classreq(0x21, 0x86, 0, NET_COMM_IF, 8) && !ep0_stall, "SET_NTB_INPUT_SIZE 16384 / 0 (8 bytes)");
+    CHECK(vreq(B200_VREQ_SET_NET_CARRIER, 1, 0, STATE_RUNNING) && ep0_ack == 1 && out_running(), "carrier back at 16384");
+
+    /* net_tick: re-queues only into free buffers */
+    host_polls();
+    net_tick(); net_tick();
+    CHECK(NOTIF()->nq == 2 && notif_state(&ok) == 1 && ok, "tick re-queued the pair");
+    net_tick(); net_tick();
+    CHECK(NOTIF()->nq == 2, "tick with a full queue adds nothing");
+
+    /* SET_INTERFACE alt 0 */
+    net_setintf(NET_DATA_IF, 0);
+    CHECK(!NCM_IN() && !NCM_OUT() && !eps[CTRL_ENDPOINT_PRODUCER].enabled && !eps[CTRL_ENDPOINT_CONSUMER].enabled,
+          "alt 0: channels destroyed, endpoints off");
+    CHECK(heap_free == HEAP_AFTER_DATA_PAIR - 128, "heap back (%ld)", heap_free);
+    net_setintf(NET_DATA_IF, 1);
+    CHECK(out_running(), "alt 1 again with the carrier still on: OUT armed");
+
+    /* DMA re-init (B200_VREQ_SET_CONFIG: b200_fw_stop + b200_fw_start, no SET_CONFIGURATION) */
+    net_fw_stop();
+    CHECK(!NOTIF() && !NCM_IN() && !NCM_OUT() && heap_free == HEAP_AFTER_DATA_PAIR, "fw_stop frees everything");
+    net_fw_start(CY_U3P_SUPER_SPEED);
+    CHECK(NCM_IN() && NCM_OUT() && !out_running() && notif_state(NULL) == 0, "re-init: alt 1 kept, carrier off");
+    info(b);
+    CHECK(b[18] == NET_DROP_REINIT, "drop reason re-init");
+
+    /* SET_CONFIGURATION sequence */
+    vreq(B200_VREQ_SET_NET_CARRIER, 1, 0, STATE_RUNNING);
+    net_usb_reset(); net_fw_stop(); net_fw_start(CY_U3P_SUPER_SPEED);
+    CHECK(!NCM_IN() && !NCM_OUT() && notif_state(NULL) == 0, "SETCONF: back to alt 0, carrier off");
+
+    /* heap short: IN falls back to one buffer */
+    net_fw_stop();
+    heap_free = HEAP_AFTER_DATA_PAIR - 20 * 1024;
+    net_fw_start(CY_U3P_HIGH_SPEED);
+    net_setintf(NET_DATA_IF, 1);
+    CHECK(NCM_IN() && NCM_IN()->count == 1 && NCM_OUT() && NCM_OUT()->count == 2, "short heap: IN 1 x 16 KiB");
+    CHECK(eps[CTRL_ENDPOINT_PRODUCER].size == 512 && eps[CTRL_ENDPOINT_PRODUCER].burst == 1, "HS: 512, burst 1");
+    CHECK(le32(NOTIF()->q[0] + 8) == 480000000u, "HS speed notification");
+    info(b);
+    CHECK(le32(b + 36) == 1 && b[16] == 1, "alloc_fail counted, in_bufs 1");
+    net_fw_stop();
+    heap_free = 1000;
+    net_fw_start(CY_U3P_SUPER_SPEED);
+    net_setintf(NET_DATA_IF, 1);
+    CHECK(!NCM_IN() && !NCM_OUT() && !out_running(), "no heap: no channels (endpoints NAK)");
+    CHECK(vreq(B200_VREQ_SET_NET_CARRIER, 1, 0, STATE_RUNNING) && !out_running(), "and carrier on cannot arm anything");
+
+    CHECK(bad_ops == 0, "no DMA call on a missing channel in the main sequence (%d)", bad_ops);
+
+    /* --- a vendor-interface host on net firmware ---
+     * cdc_ncm binds (alt 1); a host that claims interfaces 1..4 with libusb auto-detach unbinds it (SET_INTERFACE
+     * alt 0) and never selects alt 1, then loads the FPGA: 0x55, 0x02 (each drops the carrier), the bitstream, 0x72
+     * TOGGLE_GPIF_RESET. The firmware must survive all of it with the NCM channels absent. Such a host cannot reach
+     * 0x04 / 0x88 at all: they are not in the data interface's active altsetting, so usbfs refuses a transfer to them
+     * (ENOENT) before anything reaches the bus. */
+    net_fw_stop(); heap_free = HEAP_AFTER_DATA_PAIR; bad_ops = 0;
+    net_usb_reset();
+    net_fw_start(CY_U3P_SUPER_SPEED);
+    net_setintf(NET_DATA_IF, 1);                                    /* cdc_ncm bind */
+    CHECK(NCM_IN() && NCM_OUT() && !out_running(), "vendor host: cdc_ncm bound, alt 1, OUT held");
+    net_setintf(NET_DATA_IF, 0);                                    /* auto-detach: unbind */
+    CHECK(!NCM_IN() && !NCM_OUT() && heap_free == HEAP_AFTER_DATA_PAIR - 128, "vendor host: unbind frees the NCM channels");
+    net_setintf(NET_DATA_IF, 0);                                    /* a second alt 0 (release of a claimed if) */
+    net_carrier_drop(NET_DROP_FPGA_LOAD);                           /* 0x55 */
+    net_carrier_drop(NET_DROP_FPGA_LOAD);                           /* 0x02 */
+    net_gpif_reset();                                               /* 0x72 after the bitstream */
+    CHECK(bad_ops == 0, "vendor host: no DMA call on a missing channel (%d)", bad_ops);
+    CHECK(lock_depth == 0, "vendor host: lock released");
+    CHECK(!NCM_IN() && !NCM_OUT() && !eps[CTRL_ENDPOINT_PRODUCER].enabled && !eps[CTRL_ENDPOINT_CONSUMER].enabled,
+          "vendor host: 0x04 / 0x88 stay disabled at alt 0 (the host cannot reach them)");
+    CHECK(NOTIF() && NOTIF()->running && notif_state(&ok) == 0 && ok, "vendor host: notification channel alive, disconnected");
+    CHECK(vreq(B200_VREQ_SET_NET_CARRIER, 1, 0, STATE_RUNNING) && ep0_ack == 1 && !out_running(),
+          "vendor host: carrier on at alt 0 acked, nothing to arm");
+    net_setintf(NET_DATA_IF, 1);                                    /* a net-aware host selecting alt 1 later */
+    CHECK(NCM_IN() && NCM_IN()->running && out_running(), "vendor host: alt 1 afterwards arms OUT with the carrier on");
+    CHECK(bad_ops == 0 && heap_free == HEAP_AFTER_DATA_PAIR - 128 - 32768 - 4096, "vendor host: heap %ld", heap_free);
+
+    printf("%d checks, %d failed\n", checks, fails);
+    return fails ? 1 : 0;
+}

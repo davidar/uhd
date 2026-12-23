@@ -1,0 +1,227 @@
+# B200 net firmware: design notes
+
+The net firmware is the B200 FX3 firmware with a USB CDC-NCM network function added on the control endpoint pair
+(EP 0x04 OUT / EP 0x88 IN, GPIF sockets 2 and 3), beside the unchanged sample data pair (EP 0x02 / EP 0x86). An FPGA
+image that frames Ethernet into NCM transfer blocks (NTBs) on GPIF thread 3 then appears to the host as a USB
+network interface, with no host driver beyond Linux's own `cdc_ncm`. It was written for an XC7K325T SDR built on the
+B210 design, whose FPGA image carries its control plane as IPv6/UDP over
+that interface.
+
+Everything here is under `#if B200_NET`; the makefile sets `B200_NET=1` by default and `make B200_NET=0` builds the
+vendor-only firmware. In these notes "dma4" means that vendor-only firmware with 4 data DMA buffers per direction (the
+`dma_buffer_count` default in `b200_main.c`), which is what the net firmware extends.
+
+Files: `firmware/b200_net.c` and `firmware/b200_net.h` (the NCM function), hooks in `firmware/b200_main.c`, two
+vendor request numbers in `firmware/b200_const.h`, offline tests in `net-test/`.
+
+## USB layout
+
+The device and qualifier descriptors are dma4's except bDeviceClass/SubClass/Protocol, which become **EF/02/01**
+(interface association). With dma4's 0xFF, Linux would never bind `cdc_ncm`: `usb_match_one_id_intf()` does not match
+an interface class on a vendor-class device unless the ID entry names a VID, and `cdc_ncm`'s generic entry is
+`USB_INTERFACE_INFO(COMM, NCM, NONE)`. VID/PID still come from the EEPROM at run time; bcdDevice, strings 1-3, BOS and
+the EP0 sizes are unchanged.
+
+Two interface layouts build (`NET_LAYOUT_B`):
+
+| | layout A (`NET_LAYOUT_B=0`) | layout B (default) |
+|---|---|---|
+| vendor interfaces | if0: bulk OUT 0x02 + bulk IN 0x86 | if0 (empty), if1 (0x02), if2 (0x86): dma4's, byte for byte |
+| IAD | first 1, count 2, 02/0D/00 | first 3, count 2, 02/0D/00 |
+| CDC communication | if1 | if3 |
+| CDC data | if2 | if4 |
+| interfaces / endpoints over all alt settings | 3 / 5 | 5 / 5 |
+
+The communication interface (02/0D/00) carries Header 1.10, Union (comm -> data), Ethernet Networking (iMACAddress =
+string 4, wMaxSegmentSize, no statistics, no multicast filters) and NCM 1.00 (bmNetworkCapabilities 0x09: packet
+filter and max datagram size requests), and interrupt IN 0x83, 16 bytes every 16 ms. The data interface (0A/00/01)
+has alt 0 with no endpoints and alt 1 with bulk OUT 0x04 and bulk IN 0x88 (SuperSpeed 1024 bytes burst 8, dma4's
+control pair settings; high speed 512; full speed 64).
+
+Layout B keeps dma4's vendor interfaces where a vendor host expects them; such a host only has to claim interfaces 1
+and 2 (claiming 3 and 4 with libusb auto-detach unbinds `cdc_ncm`). Layout A is the minimal composite and fails such a
+host at interface 3. A host tells the net firmware from dma4 without opening the device by bDeviceClass (0xEF against
+0xFF) or by the endpoint count over all alt settings (5 against 4), and with the device open by GET_NET_INFO.
+
+The iMACAddress string is a build option, `NET_MAC_ADDR` (12 hex digits; default `02B210000001`, a locally
+administered unicast address). Linux takes it as the host interface's MAC address. Give each board its own when
+several share a host.
+
+## NTB parameters
+
+GET_NTB_PARAMETERS answers: 16-bit NTBs only; dwNtbInMaxSize 16384; dwNtbOutMaxSize 2048; divisor 4, remainder 2,
+alignment 4 in both directions; wNtbOutMaxDatagrams 1. One datagram per OUT NTB lets the FPGA treat one OUT buffer as
+one frame. Linux `cdc_ncm` then uses rx_max = 16384 and tx_max = 2048, and never sends SET_NTB_INPUT_SIZE at bind. At
+SuperSpeed an OUT NTB is at most 2048 bytes, one buffer, and is never padded; at high speed `cdc_ncm` pads NTBs over
+512 bytes to 2048. A 2048-byte NTB fills its buffer and commits without a short packet (`cdc_ncm` sends no ZLP).
+
+## DMA heap
+
+With `fx3_mem_map.patch` applied to SDK 1.3.5 (512 KiB part), the memory map is:
+
+| region | base | size |
+|---|---|---|
+| code | 0x40003000 | 212 KiB |
+| data | 0x40038000 | 32 KiB |
+| newlib heap | 0x40040000 | 16 KiB |
+| driver heap (thread stacks, SDK structures) | 0x40044000 | 32 KiB |
+| **DMA buffer heap** (`CyU3PDmaBufferAlloc`) | 0x4004C000 | **0x2C000 = 176 KiB** |
+| 2-stage boot area (unused by the image) | 0x40078000 | 32 KiB |
+
+The allocator in `cyfxtx.c` keeps a bitmap of 32-byte cache lines and allocates next-fit, at least 2 lines per block.
+Consecutive blocks pack without a gap and line 0 is never handed out, so a block costs ceil(size / 32) lines and
+5631 of the 5632 lines (180192 bytes) are usable. The error-detection header is only added after
+`CyU3PBufMgrEnableChecks()`, which this firmware never calls. Within the SDK library only the USB driver's EP0 channel
+allocates from this heap here (one channel without buffers, one with 2 x 512 bytes): the debug module is never
+initialised and the device is not a USB host.
+
+| user | dma4 | net |
+|---|---|---|
+| SDK EP0 | 2 x 512 B | 2 x 512 B |
+| data OUT 0x02 -> PIB 0 (AUTO) | 4 x 16 KiB | 4 x 16 KiB |
+| data IN PIB 1 -> 0x86 (AUTO) | 4 x 16 KiB | 4 x 16 KiB |
+| control pair, 0x04 / 0x88 (AUTO) | 2 x 2 x 1 KiB | replaced by NCM |
+| NCM notification (MANUAL_OUT, CPU -> 0x83) | | 2 x 64 B |
+| NCM IN PIB 3 -> 0x88 (AUTO) | | **2 x 16 KiB** |
+| NCM OUT 0x04 -> PIB 2 (AUTO) | | 2 x 2 KiB |
+| total | 137216 B (133 KiB) | 169088 B |
+| free of 180192 | 42976 B | 11104 B |
+
+So NCM IN gets 2 x 16 KiB; 3 would not fit beside dma4's data pair.
+
+The NCM data channels are created on SET_INTERFACE alt 1 and destroyed on alt 0 and on CLEAR_FEATURE; they are always
+the last allocations, so a destroy and create cycle reuses the same hole. If allocation still fails (for example
+after B200_VREQ_SET_CONFIG enlarged the data pair), the IN channel falls back to one buffer; a failure is counted in
+GET_NET_INFO and leaves the data interface without channels (the endpoints NAK).
+
+## Vendor requests
+
+Two vendor request numbers, unused by the vendor firmware and the UHD host (class requests with the same bRequest
+values carry type bits 0x20, never 0x40, so they cannot collide). The vendor-only firmware stalls both.
+
+- **0x85 GET_NET_INFO** (device to host): state and counters, below. The firmware answers min(wLength, its length).
+- **0x86 SET_NET_CARRIER** (host to device, no data stage): wValue 1 turns the carrier on, 0 off. On is stalled
+  unless the FPGA is configured (state RUNNING), the NTB input size is 16384 and the device is configured. The host
+  sends 1 once it knows the loaded FPGA image serves the NCM pair.
+
+### GET_NET_INFO
+
+Little-endian. No byte changes meaning between versions, so a host asking for fewer bytes reads exactly what it read
+from an older firmware. The magic 0x544E474D ("MGNT" in memory order) identifies the reply.
+
+Version 1 (48 bytes) is the whole reply of the first net firmware:
+
+| bytes | content |
+|---|---|
+| 0 | u32 magic 0x544E474D |
+| 4 | u16 version |
+| 6 | u16 length |
+| 8 | u32 features: bit 0 NCM function, bit 1 layout B |
+| 12 | carrier enabled |
+| 13 | data interface alt setting |
+| 14 | NCM data channels up |
+| 15 | OUT channel armed |
+| 16 / 17 | NCM IN / OUT buffers allocated |
+| 18 | last carrier drop: 0 none, 1 host, 2 FPGA load, 3 GPIF reset, 4 USB reset or SET_CONFIGURATION, 5 DMA re-init |
+| 19 | a refused NTB input size is in force |
+| 20 | u32 carrier enables |
+| 24 | u32 carrier drops |
+| 28 | u32 SET_INTERFACE requests on the data interface |
+| 32 | u32 CLEAR_FEATURE requests on NCM endpoints |
+| 36 | u32 DMA allocation failures |
+| 40 | u32 notifications committed |
+| 44 | u32 host NTB input size |
+
+## Carrier gating
+
+NETWORK_CONNECTION reports "disconnected" from SET_CONFIGURATION until SET_NET_CARRIER(1), so the host sends nothing
+until the FPGA image that will parse it is loaded. The carrier drops again on the FPGA load requests 0x02
+(BITSTREAM_START) and 0x55 (FPGA_CONFIG), handled in the USB thread before the FPGA thread tears GPIF down; on GPIF
+reset (0x72); on USB reset, disconnect or SET_CONFIGURATION; on a DMA re-init (B200_VREQ_SET_CONFIG); on
+SET_NET_CARRIER(0); and on a SET_NTB_INPUT_SIZE other than 16384.
+
+Linux mostly honours the carrier (from the kernel source): `usbnet_probe` turns it off for `cdc_ncm`
+(FLAG_LINK_INTR), and only a NETWORK_CONNECTION(1) notification turns it on; while it is off the qdisc stays
+`noop_qdisc` and drops every packet, qdisc-bypass transmits are dropped, and usbnet submits no RX URBs. Two gaps
+remain: a few microseconds between `register_netdev()` and the first carrier-off (the interface is not up then), and
+URBs already submitted when the carrier drops. So the firmware also holds the NCM OUT channel: it is created at alt 1
+but given a transfer only while the carrier is on (EP 0x04 NAKs until then), and every drop resets it, discarding
+what it holds, and resets and restarts the IN channel, discarding NTBs from the previous FPGA image.
+SET_NET_CARRIER(1) empties both before arming.
+
+Notifications: CONNECTION_SPEED_CHANGE (16 bytes) then NETWORK_CONNECTION (8 bytes), speed first as CDC-NCM 7.1 asks.
+On every carrier change the notification channel is reset first, so a queued "connected" can never be read after a
+drop. `net_tick` (main thread, every second) re-queues the pair into free buffers only.
+
+## Requests on the NCM interfaces
+
+- SET_INTERFACE acts only on the NCM data interface. Alt 1 enables 0x04 and 0x88, creates the IN channel (PIB 3 to
+  UIB consumer 8) and the OUT channel (UIB producer 4 to PIB 2), starts IN and arms OUT only with the carrier. Alt 0
+  destroys both and disables the endpoints. The data pair's channels are never touched.
+- CLEAR_FEATURE(ENDPOINT_HALT) on 0x04, 0x88 or 0x83 resets only that NCM channel (0x04 is re-armed only with the
+  carrier); 0x02 and 0x86 keep the vendor handling.
+- Class requests to the communication interface: GET_NTB_PARAMETERS, GET/SET_NTB_FORMAT (16-bit only),
+  GET/SET_NTB_INPUT_SIZE, GET/SET_MAX_DATAGRAM_SIZE, GET/SET_CRC_MODE (off only), SET_ETHERNET_PACKET_FILTER (acked).
+  Everything else stalls.
+- SET_NTB_INPUT_SIZE cannot be refused by value: the SDK completes the status stage together with the data stage
+  (`CyU3PUsbGetEP0Data`). A wrong length is stalled; a value other than 16384, or a nonzero wNtbInMaxDatagrams, is
+  recorded, drops the carrier and blocks SET_NET_CARRIER(1) until 16384 is set again or the device re-enumerates.
+  Without carrier the host has no RX URBs outstanding, so no 16 KiB NTB can land in a smaller URB.
+
+Threads: all NCM channel and state work takes `net_lock`: the USB driver thread (callbacks, vendor and class
+requests), the re-enumeration thread (DMA re-init) and the main thread (`net_tick`). The FPGA thread never touches
+NCM handles.
+
+A vendor host that claims interfaces 1..4 with libusb auto-detach unbinds `cdc_ncm`, leaves the data interface at alt
+0 and cannot reach 0x04 or 0x88 at all: usbfs only knows the endpoints of the active alt setting and refuses a
+transfer to them (ENOENT, which libusb reports as LIBUSB_ERROR_IO) before anything reaches the bus. Such a host must
+leave the control pair alone on net firmware. The firmware itself survives the sequence (bind, auto-detach, FPGA
+load, GPIF reset) with the NCM channels absent; the logic test replays it.
+
+## Building
+
+Build as the vendor firmware (`../README.md`): `make` in `firmware/` with the FX3 SDK set up. The switches are make
+variables:
+
+| variable | default | effect |
+|---|---|---|
+| `B200_NET` | 1 | 0 builds the vendor-only firmware (dma4) |
+| `NET_LAYOUT_B` | 1 | 0 builds layout A |
+| `NET_MAC_ADDR` | 02B210000001 | iMACAddress, 12 hex digits |
+
+A build with `B200_NET=0` reproduces dma4: the hex differs only in the lines that hold `__DATE__` and `__TIME__`.
+
+## Testing
+
+`net-test/` checks the firmware without a board:
+
+    make -C net-test check FX3FWROOT=<FX3 SDK firmware directory> [BUILDS=<dir>]
+
+- `test_net_logic.c` compiles the real `b200_net.c` for the host against the SDK headers, with the SDK calls replaced
+  by a model: DMA channels, the heap above, endpoints and EP0. A call on a channel that does not exist counts as a
+  failure. It checks the class request bytes, carrier gating (the OUT channel never runs without the carrier, across
+  enable, FPGA load, GPIF reset, CLEAR_FEATURE, SET_NTB_INPUT_SIZE, DMA re-init and SET_CONFIGURATION), the
+  notification order, heap use, the one-buffer fallback, high-speed sizes and the vendor-host sequence above. It
+  builds once per configuration.
+- `test_net_desc.py` reads the descriptors out of a linked ELF and parses them as the Linux USB core and `cdc_ncm`
+  bind: the class match including the vendor-class rule, IAD, union and functional descriptors, endpoints per speed,
+  iMACAddress format (`--mac` checks the value), and the data alt settings; the data pair's bytes against the dma4
+  ELF, layout B's interfaces 0..2 byte for byte, and the device descriptor differing from dma4's only in the class
+  bytes. `check` runs it on whichever firmware builds exist under `BUILDS` (default `OUT`): `b-dma4`, `b-netA`,
+  `b-netB`.
+
+## Hardware status
+
+Run on a B210-class board (OpenSourceSDRLab B210 Kintex-7, CYUSB3014) with an XC7K325T FPGA image that implements the
+NCM framing, on Linux with the stock `cdc_ncm`:
+
+- Layout B enumerates, `cdc_ncm` binds and holds the carrier off until SET_NET_CARRIER(1), and the data pair keeps
+  working beside it. Board-to-host NTBs on GPIF thread 3 reach the host interface, and host-to-board datagrams
+  reach the FPGA.
+- Sustained host-to-board traffic from about 1000 datagrams/s starves the main thread's watchdog clear and the chip
+  resets into the bootloader.
+
+Not run on hardware:
+
+- Layout A, full-speed and high-speed operation.
+- The `NET_MAC_ADDR` option: checked offline only.

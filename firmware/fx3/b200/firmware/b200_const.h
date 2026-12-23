@@ -76,6 +76,11 @@
 #define B200_VREQ_GET_USB_SPEED         (uint8_t)(0x80)
 #define B200_VREQ_GET_STATUS            (uint8_t)(0x83)
 #define B200_VREQ_GET_PART_INFO         (uint8_t)(0x84)   /* part number, FX3 SDK version, SYS_CLK */
+#if B200_NET
+/* net firmware only (b200_net.c); the vendor-only firmware stalls both */
+#define B200_VREQ_GET_NET_INFO          (uint8_t)(0x85)   /* IN: NET_INFO_LEN bytes, magic NET_INFO_MAGIC (b200_net.h) */
+#define B200_VREQ_SET_NET_CARRIER       (uint8_t)(0x86)   /* OUT, no data: wValue 1 carrier on, 0 off */
+#endif
 #define B200_VREQ_RESET_DEVICE          (uint8_t)(0x99)
 #define B200_VREQ_EEPROM_WRITE          (uint8_t)(0xBA)
 #define B200_VREQ_EEPROM_READ           (uint8_t)(0xBB)

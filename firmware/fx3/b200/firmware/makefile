@@ -20,6 +20,22 @@ MODULE = b200_main
 
 SOURCE += $(MODULE).c b200_i2c.c b200_usb_descriptors.c ../common/common_helpers.c ../common/common_descriptors.c cyfxtx.c
 
+# net firmware (../NET_NOTES.md): a CDC-NCM function on the ctrl pair. `make B200_NET=0` builds the vendor-only firmware
+# (dma4) as it was. NET_LAYOUT_B=1 (default): CDC interfaces 3+4 after the three vendor interfaces; 0 = layout A.
+# NET_MAC_ADDR: the iMACAddress, 12 hex digits (default 02B210000001, a locally administered unicast address).
+B200_NET ?= 1
+NET_LAYOUT_B ?= 1
+ifeq ($(B200_NET),1)
+SOURCE += b200_net.c
+CCFLAGS += -DB200_NET=1 -DNET_LAYOUT_B=$(NET_LAYOUT_B)
+ifdef NET_MAC_ADDR
+ifneq ($(shell echo '$(NET_MAC_ADDR)' | grep -xE '[0-9A-Fa-f]{12}'),$(NET_MAC_ADDR))
+$(error NET_MAC_ADDR must be 12 hex digits)
+endif
+CCFLAGS += "-DNET_MAC_CHARS=$(shell echo '$(NET_MAC_ADDR)' | tr a-f A-F | sed "s/./'&',/g; s/,$$//")"
+endif
+endif
+
 INCFLAGS = -I../common
 
 LDLIBS  += \
