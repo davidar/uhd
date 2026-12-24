@@ -38,6 +38,8 @@
 #endif
 #if B200_NET && B200_NET3
 #include "b200_dfu.h"
+#include "cyu3mmu.h"
+#include "cyu3vic.h"
 #endif
 
 /* The vendor data pair (EP 0x02 / 0x86, PIB sockets 0 / 1): every build has it except net3 (B200_NET3), whose FPGA
@@ -2558,6 +2560,119 @@ int dfu_hook_fpga_write(const uint8_t *buf, uint16_t len)
     r = CyU3PSpiTransmitWords((uint8_t *)buf, len);
     CyU3PThreadSleep(1);                /* as the vendor request path: the SPI FIFO drains before the next block */
     return r == CY_U3P_SUCCESS ? 0 : -1;
+}
+
+/* ---- DFU alternate 1: replacing the FX3 firmware (../NET_NOTES.md "DFU", "Firmware alternate") ----
+ * Staging: the 2-stage boot area (0x40078000..0x4007F000, unused: this firmware is loaded by the boot ROM) first, then
+ * 4 KiB buffers from the DMA buffer heap, which the NCM function gives back when the first chunk is taken (its DMA
+ * channels hold 72 KiB). The top 4 KiB of RAM hold the copy stub and the segment table during the jump. Everything
+ * above DFU_FW_DEST_TOP, so the copy into the new image's places never overwrites what it copies from. */
+#define DFU_BOOT_AREA       0x40078000u
+#define DFU_STUB_AREA       0x4007F000u
+#define DFU_STUB_TABLE      (DFU_STUB_AREA + 0x100u)
+#define DFU_HEAP_CHUNK      4096u
+#define DFU_MAX_CHUNKS      64
+#define GCTLAON_CONTROL     ((uvint32_t *)0xE0050000u)    /* gctlaon_regs.h (SDK source): GCTLAON->control */
+#define GCTL_WARM_BOOT      (1u << 29)
+#define GCTL_HARD_RESET_N   (1u << 31)
+typedef char dfu_check_table[(DFU_STUB_TABLE + DFU_MAX_SEGS * 12u <= 0x40080000u) ? 1 : -1];
+
+static uint8_t *g_dfu_chunks[DFU_MAX_CHUNKS];
+static int g_dfu_nchunks, g_dfu_boot_used, g_dfu_ncm_down;
+static CyU3PTimer g_dfu_timer;
+static const dfu_seg_t *g_dfu_segs; static int g_dfu_nsegs; static uint32_t g_dfu_entry;
+
+uint8_t *dfu_hook_stage_alloc(uint32_t *size)
+{
+    uint8_t *b;
+    if (!g_dfu_ncm_down) {
+        net_fw_stop();                  /* carrier off, NCM channels and their 72 KiB of buffers gone */
+        g_dfu_ncm_down = 1;
+    }
+    if (!g_dfu_boot_used) {
+        g_dfu_boot_used = 1;
+        *size = DFU_STUB_AREA - DFU_BOOT_AREA;
+        return (uint8_t *)DFU_BOOT_AREA;
+    }
+    if (g_dfu_nchunks == DFU_MAX_CHUNKS) return NULL;
+    b = (uint8_t *)CyU3PDmaBufferAlloc(DFU_HEAP_CHUNK);
+    if (!b) return NULL;
+    g_dfu_chunks[g_dfu_nchunks++] = b;
+    *size = DFU_HEAP_CHUNK;
+    return b;
+}
+
+void dfu_hook_stage_release(void)
+{
+    while (g_dfu_nchunks) CyU3PDmaBufferFree(g_dfu_chunks[--g_dfu_nchunks]);
+    g_dfu_boot_used = 0;
+    if (g_dfu_ncm_down) {
+        g_dfu_ncm_down = 0;
+        if (g_app_running) net_fw_start(CyU3PUsbGetSpeed());   /* back as it was (alt 1 again if cdc_ncm had it) */
+    }
+}
+
+/* The copy stub, ARM code with no literal pool and no calls, copied to DFU_STUB_AREA and run from there with
+ * r0 = segment table, r1 = count, r2 = entry, r3 = the GCTL control word to write. It copies each segment word by
+ * word, puts the entry where the boot ROM's warm boot looks for it (0x40000000, as CyU3PDeviceReset(CyTrue) does in
+ * the SDK), drains the write buffer and asserts the warm reset: RAM is kept, every block is reset, the ROM jumps to
+ * the new entry, and the new firmware enumerates from scratch. */
+extern const uint8_t dfu_stub_start[], dfu_stub_end[];
+__asm__(
+    "    .section .text.dfu_stub,\"ax\",%progbits\n"
+    "    .arm\n"
+    "    .align 2\n"
+    "    .global dfu_stub_start\n"
+    "    .global dfu_stub_end\n"
+    "dfu_stub_start:\n"
+    "1:  cmp     r1, #0\n"
+    "    beq     3f\n"
+    "    ldmia   r0!, {r4, r5, r6}\n"           /* dst, src, words */
+    "2:  cmp     r6, #0\n"
+    "    beq     4f\n"
+    "    ldr     r7, [r5], #4\n"
+    "    str     r7, [r4], #4\n"
+    "    sub     r6, r6, #1\n"
+    "    b       2b\n"
+    "4:  sub     r1, r1, #1\n"
+    "    b       1b\n"
+    "3:  mov     r4, #0x40000000\n"
+    "    str     r2, [r4]\n"                     /* warm boot entry */
+    "    mov     r7, #0\n"
+    "    mcr     p15, 0, r7, c7, c10, 4\n"        /* drain write buffer */
+    "    mcr     p15, 0, r7, c7, c5, 0\n"         /* invalidate I-cache */
+    "    mov     r4, #0xE0000000\n"
+    "    orr     r4, r4, #0x00050000\n"           /* GCTLAON->control */
+    "    str     r3, [r4]\n"
+    "5:  b       5b\n"
+    "dfu_stub_end:\n"
+    "    .text\n");
+
+static void dfu_jump_cb(uint32_t arg)
+{
+    uint32_t ctrl, i, n = (uint32_t)(dfu_stub_end - dfu_stub_start);
+    dfu_seg_t *table = (dfu_seg_t *)DFU_STUB_TABLE;
+    void (*stub)(const dfu_seg_t *, int, uint32_t, uint32_t) = (void (*)(const dfu_seg_t *, int, uint32_t, uint32_t))DFU_STUB_AREA;
+    (void)arg;
+    msg("dfu: jumping to new firmware, entry 0x%x, %d pieces", g_dfu_entry, g_dfu_nsegs);
+    CyU3PThreadSleep(5);                /* let the message out */
+    CyU3PVicDisableAllInterrupts();
+    __asm__ __volatile__ ("mrs r0, cpsr\n orr r0, r0, #0xC0\n msr cpsr_c, r0\n" ::: "r0", "memory");
+    CyU3PSysClearDCache();              /* D-cache is off in this firmware (b200 main); harmless if so */
+    CyU3PSysDisableDCache();
+    for (i = 0; i < n; i++) ((uint8_t *)DFU_STUB_AREA)[i] = dfu_stub_start[i];
+    for (i = 0; i < (uint32_t)g_dfu_nsegs; i++) table[i] = g_dfu_segs[i];
+    CyU3PSysFlushICache();
+    ctrl = (*GCTLAON_CONTROL | GCTL_WARM_BOOT) & ~GCTL_HARD_RESET_N;
+    stub(table, g_dfu_nsegs, g_dfu_entry, ctrl);
+    for (;;) ;
+}
+
+void dfu_hook_fw_manifest(const dfu_seg_t *segs, int n, uint32_t entry)
+{
+    g_dfu_segs = segs; g_dfu_nsegs = n; g_dfu_entry = entry;
+    /* after this request's status stage: the copy runs from the timer thread 50 ms later */
+    CyU3PTimerCreate(&g_dfu_timer, dfu_jump_cb, 0, 50, 0, CYU3P_AUTO_ACTIVATE);
 }
 #else
 #define FPGA_PHASE(p)       do { } while (0)

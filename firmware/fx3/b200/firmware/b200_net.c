@@ -124,7 +124,7 @@ const uint8_t net_dev_qual_desc_[] __attribute__ ((aligned (32))) =
 #define DFU_IFD(a)       0x09, CY_U3P_USB_INTRFC_DESCR, DFU_IF, (a), 0x00, 0xFE, 0x01, 0x02, 0x00
 #define DFU_FUNCTIONAL   0x09, 0x21, DFU_ATTRIBUTES, LO(DFU_DETACH_TIMEOUT), HI(DFU_DETACH_TIMEOUT), \
                          LO(DFU_XFER_SIZE), HI(DFU_XFER_SIZE), 0x10, 0x01      /* bcdDFUVersion 1.10 */
-#define DFU_PART         , DFU_IFD(DFU_ALT_FPGA), DFU_FUNCTIONAL
+#define DFU_PART         , DFU_IFD(DFU_ALT_FPGA), DFU_IFD(DFU_ALT_FW), DFU_FUNCTIONAL
 #define DFU_LEN          (9 * DFU_NUM_ALTS + 9)
 #else
 #define DFU_PART

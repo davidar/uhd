@@ -48,6 +48,52 @@ int dfu_hook_fpga_write(const uint8_t *b, uint16_t n)
     return 0;
 }
 
+/* ---- staging model (alternate 1) ---------------------------------------------------------------------------- */
+static uint8_t pool[64][1024]; static int pool_used, pool_max = 64, releases, manifests;
+static const dfu_seg_t *man_segs; static int man_n; static uint32_t man_entry; static int man_after_status;
+uint8_t *dfu_hook_stage_alloc(uint32_t *size)
+{
+    if (pool_used >= pool_max) return NULL;
+    *size = pool_used == 0 ? 1000 : 1024;        /* first chunk not a multiple of the record sizes */
+    return pool[pool_used++];
+}
+void dfu_hook_stage_release(void) { releases++; pool_used = 0; }
+void dfu_hook_fw_manifest(const dfu_seg_t *segs, int n, uint32_t entry)
+{
+    manifests++; man_segs = segs; man_n = n; man_entry = entry; man_after_status = ep0_in_len == 6 && ep0_in[4] == DFU_ST_MANIFEST;
+}
+
+/* a Cypress boot image: records (addr, words) filled with a pattern */
+static uint8_t img[32768]; static int img_len;
+static uint32_t pat(uint32_t a) { return a * 2654435761u ^ 0x5a5a1234u; }
+static void put32(uint32_t v) { img[img_len++] = (uint8_t)v; img[img_len++] = (uint8_t)(v >> 8); img[img_len++] = (uint8_t)(v >> 16); img[img_len++] = (uint8_t)(v >> 24); }
+static void make_img(const uint32_t *addr, const uint32_t *words, int nrec, uint32_t entry, int bad_sum)
+{
+    uint32_t sum = 0; int r; uint32_t i;
+    img_len = 0;
+    img[img_len++] = 'C'; img[img_len++] = 'Y'; img[img_len++] = 0x1C; img[img_len++] = 0xB0;
+    for (r = 0; r < nrec; r++) {
+        put32(words[r]); put32(addr[r]);
+        for (i = 0; i < words[r]; i++) { uint32_t w = pat(addr[r] + 4 * i); put32(w); sum += w; }
+    }
+    put32(0); put32(entry); put32(sum + (bad_sum ? 1 : 0));
+}
+/* the staged segments reproduce every record word at its address */
+static int segs_match(const uint32_t *addr, const uint32_t *words, int nrec)
+{
+    const dfu_seg_t *sg; int n = dfu_fw_segments(&sg), k, r; uint32_t i, total = 0, want = 0;
+    for (k = 0; k < n; k++) {
+        for (i = 0; i < sg[k].words; i++) {
+            const uint8_t *p = sg[k].src + 4 * i;
+            uint32_t w = p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+            if (w != pat(sg[k].dst + 4 * i)) return 0;
+        }
+        total += sg[k].words;
+    }
+    for (r = 0; r < nrec; r++) want += words[r];
+    return total == want;
+}
+
 /* ---- host side ------------------------------------------------------------------------------------------------ */
 #define OUT_IF 0x21
 #define IN_IF  0xA1
@@ -184,6 +230,84 @@ int main(void)
     CHECK(getstate() == DFU_ST_IDLE, "SET_INTERFACE mid-download: dfuIDLE");
     dfu_setintf(DFU_IF + 1, 0);
     CHECK(getstate() == DFU_ST_IDLE, "SET_INTERFACE on another interface ignored");
+
+    /* --- alternate 1: firmware image --- */
+    {
+        static const uint32_t A[] = { 0x200, 0x40003000, 0x40038000 }, W[] = { 700, 3000, 300 };
+        int sent, n, blk_no;
+        dfu_setintf(DFU_IF, DFU_ALT_FW);
+        i = fpga_begins;
+        make_img(A, W, 3, 0x40003100, 0);
+        for (sent = 0, blk_no = 0; sent < img_len; sent += n, blk_no++) {
+            n = img_len - sent < 777 ? img_len - sent : 777;        /* odd block size: words split across blocks */
+            dnload((uint16_t)blk_no, img + sent, (uint16_t)n);
+            s = getstatus(&status, NULL);
+            if (s != DFU_ST_DNLOAD_IDLE) break;
+        }
+        CHECK(s == DFU_ST_DNLOAD_IDLE && status == DFU_OK && fpga_begins == i, "image downloaded (%d bytes), no FPGA session", img_len);
+        CHECK(segs_match(A, W, 3) && pool_used > 1, "staged segments hold every record word (%d chunks)", pool_used);
+        CHECK(manifests == 0, "nothing copied before manifestation");
+        req(OUT_IF, DFU_DNLOAD, (uint16_t)blk_no, 0);
+        s = getstatus(&status, &poll);
+        CHECK(s == DFU_ST_MANIFEST && poll == DFU_POLL_FW_MANIFEST && manifests == 1 && man_after_status
+              && man_entry == 0x40003100, "manifest: dfuMANIFEST sent, then the copy + jump hook (entry 0x%x)", man_entry);
+        CHECK(releases == 0 || pool_used > 0, "the chunks are not released under the copy");
+        dfu_usb_reset();                        /* (the device would be gone; the model carries on) */
+        manifests = 0; pool_used = 0;
+
+#define SEND_ALL() do { dfu_setintf(DFU_IF, DFU_ALT_FW); for (sent = 0, blk_no = 0; sent < img_len; sent += n, blk_no++) { \
+            n = img_len - sent < 1024 ? img_len - sent : 1024; dnload((uint16_t)blk_no, img + sent, (uint16_t)n); \
+            s = getstatus(&status, NULL); if (s != DFU_ST_DNLOAD_IDLE) break; } } while (0)
+        make_img(A, W, 3, 0x40003100, 1);
+        SEND_ALL();
+        CHECK(s == DFU_ST_ERROR && status == DFU_ERR_VERIFY && manifests == 0, "bad checksum: errVERIFY");
+        req(OUT_IF, DFU_CLRSTATUS, 0, 0);
+        CHECK(pool_used == 0 && releases > 0, "staging released after the error");
+        {
+            static const uint32_t A2[] = { 0x40040000 }, W2[] = { 4 };
+            make_img(A2, W2, 1, 0x40003100, 0);
+            SEND_ALL();
+            CHECK(s == DFU_ST_ERROR && status == DFU_ERR_ADDRESS, "record above DFU_FW_DEST_TOP: errADDRESS");
+            req(OUT_IF, DFU_CLRSTATUS, 0, 0);
+        }
+        {
+            static const uint32_t A3[] = { 0x3FF0 }, W3[] = { 8 };       /* runs past the I-TCM */
+            make_img(A3, W3, 1, 0x40003100, 0);
+            SEND_ALL();
+            CHECK(s == DFU_ST_ERROR && status == DFU_ERR_ADDRESS, "record crossing the I-TCM top: errADDRESS");
+            req(OUT_IF, DFU_CLRSTATUS, 0, 0);
+        }
+        make_img(A, W, 3, 0x40078000, 0);
+        SEND_ALL();
+        CHECK(s == DFU_ST_ERROR && status == DFU_ERR_ADDRESS, "entry in the staging area: errADDRESS");
+        req(OUT_IF, DFU_CLRSTATUS, 0, 0);
+        make_img(A, W, 3, 0x40003100, 0); img[3] = 0xB1;
+        SEND_ALL();
+        CHECK(s == DFU_ST_ERROR && status == DFU_ERR_FILE, "image type 0xB1: errFILE");
+        req(OUT_IF, DFU_CLRSTATUS, 0, 0);
+        make_img(A, W, 3, 0x40003100, 0); img[img_len++] = 0;
+        SEND_ALL();
+        CHECK(s == DFU_ST_ERROR && status == DFU_ERR_FILE, "bytes after the checksum: errFILE");
+        req(OUT_IF, DFU_CLRSTATUS, 0, 0);
+        pool_max = 3;
+        make_img(A, W, 3, 0x40003100, 0);
+        SEND_ALL();
+        CHECK(s == DFU_ST_ERROR && status == DFU_ERR_ADDRESS, "image larger than the staging area: errADDRESS");
+        req(OUT_IF, DFU_CLRSTATUS, 0, 0);
+        pool_max = 64;
+        make_img(A, W, 3, 0x40003100, 0); img_len -= 10;
+        SEND_ALL();
+        req(OUT_IF, DFU_DNLOAD, (uint16_t)blk_no, 0);
+        s = getstatus(&status, NULL);
+        CHECK(s == DFU_ST_ERROR && status == DFU_ERR_NOTDONE && manifests == 0, "truncated image: errNOTDONE at the end");
+        req(OUT_IF, DFU_CLRSTATUS, 0, 0);
+        make_img(A, W, 3, 0x40003100, 0);
+        dnload(0, img, 1024); getstatus(NULL, NULL);
+        n = releases;
+        CHECK(req(OUT_IF, DFU_ABORT, 0, 0) && getstate() == DFU_ST_IDLE && releases == n + 1 && pool_used == 0,
+              "ABORT mid-image: staging released, running firmware untouched");
+        dfu_setintf(DFU_IF, DFU_ALT_FPGA);
+    }
 
     printf("%d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
