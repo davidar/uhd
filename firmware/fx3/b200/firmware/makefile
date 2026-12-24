@@ -45,6 +45,25 @@ CCFLAGS += -DB200_NET2=1 -DNET2_DATA_BUFS=$(NET2_DATA_BUFS) -DNET_MAX_SEGMENT=$(
 ifdef NET_NTB_OUT_MAX
 CCFLAGS += -DNET_NTB_OUT_MAX=$(NET_NTB_OUT_MAX)
 endif
+# Build identity (GET_NET_INFO [64..79]): NET_BUILD_ID = the git commit's first 8 hex digits (git's short hash, so
+# `git show <id>` finds it), NET_BUILD_DATE = YYYYMMDD, NET_BUILD_DIRTY = 0/1, for example
+#   make NET_BUILD_ID=$(git rev-parse --short=8 HEAD) NET_BUILD_DATE=$(date +%Y%m%d) \
+#        NET_BUILD_DIRTY=$(git diff --quiet HEAD && echo 0 || echo 1)
+# Unset: id 0 (the host treats the build as unidentified).
+# NET_IMAGE_TAG: the first word of the image string (default b200-net2); a host project passes its own so its tools
+# can classify the hex.
+ifdef NET_IMAGE_TAG
+CCFLAGS += '-DNET_IMAGE_TAG="$(NET_IMAGE_TAG)"'
+endif
+ifdef NET_BUILD_ID
+CCFLAGS += -DNET_BUILD_ID=0x$(NET_BUILD_ID)u '-DNET_BUILD_ID_HEX="$(NET_BUILD_ID)"'
+endif
+ifdef NET_BUILD_DATE
+CCFLAGS += -DNET_BUILD_DATE=$(NET_BUILD_DATE)u
+endif
+ifdef NET_BUILD_DIRTY
+CCFLAGS += -DNET_BUILD_DIRTY=$(NET_BUILD_DIRTY)
+endif
 endif
 endif
 

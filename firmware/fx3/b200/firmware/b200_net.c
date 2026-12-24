@@ -197,9 +197,13 @@ static void chk(CyU3PReturnStatus_t s) { if (s != CY_U3P_SUCCESS) n_dma_err++; }
  * answers the same question with NET_INFO [8] bit 2 / [48]). */
 #define NET_STR_(x) #x
 #define NET_STR(x)  NET_STR_(x)
+/* the build id as 8 lowercase hex digits for the string ("00000000" when not injected); the makefile passes both forms */
+#ifndef NET_BUILD_ID_HEX
+#define NET_BUILD_ID_HEX            "00000000"
+#endif
 const char net_build_id[] __attribute__ ((used, aligned (4))) =
-    "b200-net2 seg=" NET_STR(NET_MAX_SEGMENT) " ntbout=" NET_STR(NET_NTB_OUT_MAX) " ncmin=" NET_STR(NET_IN_BUF_COUNT)
-    " ncmout=" NET_STR(NET_OUT_BUF_COUNT) " data=" NET_STR(NET2_DATA_BUFS) " sb=0 wdt=timer";
+    NET_IMAGE_TAG " seg=" NET_STR(NET_MAX_SEGMENT) " ntbout=" NET_STR(NET_NTB_OUT_MAX) " ncmin=" NET_STR(NET_IN_BUF_COUNT)
+    " ncmout=" NET_STR(NET_OUT_BUF_COUNT) " data=" NET_STR(NET2_DATA_BUFS) " sb=0 wdt=timer rel=2.3 id=" NET_BUILD_ID_HEX;
 static uint16_t data_pair_count, data_pair_size;
 
 void net_note_data_pair(uint16_t count, uint16_t size)
@@ -582,7 +586,7 @@ CyBool_t net_vreq(uint8_t bRequest, uint16_t wValue, uint16_t wIndex, uint16_t w
         put32(info + 0, NET_INFO_MAGIC);
         put16(info + 4, NET_INFO_VERSION);
         put16(info + 6, NET_INFO_LEN);
-        put32(info + 8, NET_FEATURE_NCM | (NET_LAYOUT_B ? NET_FEATURE_LAYOUT_B : 0) | (B200_NET2 ? NET_FEATURE_NET2 : 0));
+        put32(info + 8, NET_FEATURE_NCM | (NET_LAYOUT_B ? NET_FEATURE_LAYOUT_B : 0) | (B200_NET2 ? NET_FEATURE_NET2 | NET_FEATURE_BUILD_INFO : 0));
         info[12] = carrier_en; info[13] = ncm_alt; info[14] = data_up; info[15] = out_armed;
         info[16] = in_bufs; info[17] = out_bufs; info[18] = last_drop; info[19] = insize_bad;
         put32(info + 20, n_enables); put32(info + 24, n_drops); put32(info + 28, n_setintf);
@@ -596,6 +600,12 @@ CyBool_t net_vreq(uint8_t bRequest, uint16_t wValue, uint16_t wIndex, uint16_t w
         put16(info + 50, NET_MAX_SEGMENT); put32(info + 52, NET_NTB_OUT_MAX); put16(info + 56, NET_OUT_BUF_SIZE);
         info[58] = NET_IN_BUF_COUNT; info[59] = NET_OUT_BUF_COUNT;
         put16(info + 60, data_pair_size); put16(info + 62, host_max_dgram);
+        /* version 3: [64] u32 build id (git commit, first 8 hex digits; 0 = not injected), [68] u16 release
+         * (major << 8 | minor), [70] u16 build flags (NET_FWF_*), [72] u16 NCM IN buffer size, [74] u8 data-pair
+         * buffers per direction asked (build constant; [49] is what was created), [75] u8 0, [76] u32 build date
+         * YYYYMMDD (0 = not injected). features bit 3 says these are present. */
+        put32(info + 64, NET_BUILD_ID); put16(info + 68, NET_FW_RELEASE); put16(info + 70, NET_FW_FLAGS);
+        put16(info + 72, NET_IN_BUF_SIZE); info[74] = NET2_DATA_BUFS; info[75] = 0; put32(info + 76, NET_BUILD_DATE);
 #endif
         UNLOCK_NET();
         if (len > wLength) len = wLength;

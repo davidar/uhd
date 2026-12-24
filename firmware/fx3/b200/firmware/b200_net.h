@@ -124,12 +124,13 @@
 #error "DMA heap budget exceeded (NET_NOTES.md \"DMA heap\")"
 #endif
 
-/* B200_VREQ_GET_NET_INFO reply (little-endian, NET_INFO_LEN bytes; NET_NOTES.md "GET_NET_INFO"). Version 2 appends
- * bytes 48..63; bytes 0..47 keep their version 1 meanings. */
+/* B200_VREQ_GET_NET_INFO reply (little-endian, NET_INFO_LEN bytes; NET_NOTES.md "GET_NET_INFO"). Version 2 appended
+ * bytes 48..63, version 3 appends 64..79 (build identity); earlier bytes keep their meanings, so a host asking 48 or
+ * 64 bytes parses what it always did. */
 #define NET_INFO_MAGIC              0x544E474Du                 /* "MGNT" in memory order */
 #if B200_NET2
-#define NET_INFO_VERSION            2
-#define NET_INFO_LEN                64
+#define NET_INFO_VERSION            3
+#define NET_INFO_LEN                80
 #else
 #define NET_INFO_VERSION            1
 #define NET_INFO_LEN                48
@@ -137,7 +138,29 @@
 #define NET_FEATURE_NCM             (1u << 0)                   /* CDC-NCM function on the ctrl pair */
 #define NET_FEATURE_LAYOUT_B        (1u << 1)                   /* interfaces 3+4 (else 1+2) */
 #define NET_FEATURE_NET2            (1u << 2)                   /* net2: NCM-first DMA heap, bytes 48..63 present */
-#define NET_GENERATION              (B200_NET2 ? 2 : 1)         /* NET_INFO [48] on net2; the build-id string */
+#define NET_FEATURE_BUILD_INFO      (1u << 3)                   /* bytes 64..79: build id, release, flags */
+#define NET_GENERATION              (B200_NET2 ? 2 : 1)         /* NET_INFO [48] on net2 (the DMA heap generation) */
+
+/* Build identity (NET_INFO [64..79], version 3). The build passes NET_BUILD_ID (the firmware tree's git commit, first
+ * 8 hex digits), NET_BUILD_DATE (YYYYMMDD) and NET_BUILD_DIRTY (tracked changes at build time); a plain `make` leaves
+ * them 0 and the host then treats the build as unidentified. NET_FW_RELEASE: [15:8] major, [7:0] minor of the
+ * firmware release (net2 0x0200, 2.1 0x0201, 2.2 0x0202: none of those report it; this release 0x0203). */
+#ifndef NET_BUILD_ID
+#define NET_BUILD_ID                0u
+#endif
+#ifndef NET_BUILD_DATE
+#define NET_BUILD_DATE              0u
+#endif
+#ifndef NET_BUILD_DIRTY
+#define NET_BUILD_DIRTY             0
+#endif
+#define NET_FW_RELEASE              0x0203u
+#define NET_FWF_NO_SB               (1u << 0)                   /* settings-bus thread compiled out (2.1 on) */
+#define NET_FWF_WDT_TIMER           (1u << 1)                   /* watchdog also cleared from an RTOS timer (2.2 on) */
+#define NET_FWF_ID_SET              (1u << 2)                   /* NET_BUILD_ID was injected (else [64] is 0) */
+#define NET_FWF_DIRTY               (1u << 3)                   /* the tree had uncommitted tracked changes */
+#define NET_FW_FLAGS                (NET_FWF_NO_SB | NET_FWF_WDT_TIMER | (NET_BUILD_ID ? NET_FWF_ID_SET : 0) \
+                                     | (NET_BUILD_DIRTY ? NET_FWF_DIRTY : 0))
 
 /* carrier drop reasons (NET_INFO last_drop) */
 enum {
@@ -162,7 +185,12 @@ CyBool_t net_vreq(uint8_t bRequest, uint16_t wValue, uint16_t wIndex, uint16_t w
 void net_tick(void);                            /* thread_main_app, every CHECK_POWER_STATE_SLEEP_TIME */
 #if B200_NET2
 void net_note_data_pair(uint16_t count, uint16_t size);  /* b200_fw_start: what the data pair got (NET_INFO [49], [60]) */
-extern const char net_build_id[];               /* "b200-net2 ..." in the image, for tools that classify a hex file */
+/* The image string "<tag> seg=... ntbout=... ncmin=... ncmout=... data=... sb=0 wdt=timer rel=M.m id=xxxxxxxx" is in the
+ * image for hex tools; the tag is a build option (make NET_IMAGE_TAG=...) so a host project can name its builds. */
+#ifndef NET_IMAGE_TAG
+#define NET_IMAGE_TAG               "b200-net2"
+#endif
+extern const char net_build_id[];
 #endif
 
 #include "cyu3externcend.h"

@@ -175,11 +175,11 @@ static int notif_state(int *pairs_ok)
     return last;
 }
 static void host_polls(void) { chan_t *n = NOTIF(); if (n) n->nq = 0; }
-static void info(uint8_t *out) { vreq(B200_VREQ_GET_NET_INFO, 0, 64, STATE_RUNNING); memcpy(out, ep0_in, NET_INFO_LEN); }
+static void info(uint8_t *out) { vreq(B200_VREQ_GET_NET_INFO, 0, 80, STATE_RUNNING); memcpy(out, ep0_in, NET_INFO_LEN); }
 
 int main(void)
 {
-    uint8_t b[64];
+    uint8_t b[80];
     int ok, short_out;
     heap_free = HEAP_AFTER_DATA_PAIR;
     printf("layout %s: comm if %d, data if %d\n", NET_LAYOUT_B ? "B" : "A", NET_COMM_IF, NET_DATA_IF);
@@ -260,13 +260,27 @@ int main(void)
           "NET_INFO: carrier, alt, data up, OUT armed, %d/%d buffers, 1 enable", NET_IN_BUF_COUNT, NET_OUT_BUF_COUNT);
     CHECK(ep0_in_len == NET_INFO_LEN, "NET_INFO length %d", ep0_in_len);
 #if B200_NET2
-    CHECK(le16(b + 4) == 2 && le16(b + 6) == 64 && (le32(b + 8) & NET_FEATURE_NET2), "net2: version 2, 64 bytes, feature bit 2");
+    CHECK(le16(b + 4) == 3 && le16(b + 6) == 80 && (le32(b + 8) & NET_FEATURE_NET2) && (le32(b + 8) & NET_FEATURE_BUILD_INFO),
+          "v3: version 3, 80 bytes, feature bits 2 and 3");
     CHECK(b[48] == 2 && b[49] == NET2_DATA_BUFS && le16(b + 50) == NET_MAX_SEGMENT && le32(b + 52) == NET_NTB_OUT_MAX
           && le16(b + 56) == NET_OUT_BUF_SIZE && b[58] == NET_IN_BUF_COUNT && b[59] == NET_OUT_BUF_COUNT
           && le16(b + 60) == 16384 && le16(b + 62) == NET_MAX_SEGMENT, "net2: NET_INFO bytes 48..63");
+    CHECK(le32(b + 64) == NET_BUILD_ID && le16(b + 68) == 0x0203 && le16(b + 72) == NET_IN_BUF_SIZE && b[74] == NET2_DATA_BUFS
+          && b[75] == 0 && le32(b + 76) == NET_BUILD_DATE, "v3: NET_INFO bytes 64..79 (id %08x, date %u)",
+          (unsigned)le32(b + 64), (unsigned)le32(b + 76));
+    CHECK((le16(b + 70) & 3) == 3 && !!(le16(b + 70) & 4) == !!NET_BUILD_ID && !!(le16(b + 70) & 8) == !!NET_BUILD_DIRTY,
+          "v3: build flags 0x%04x (sb=0, wdt=timer, id set, dirty)", le16(b + 70));
     vreq(B200_VREQ_GET_NET_INFO, 0, 48, STATE_RUNNING);
     CHECK(ep0_in_len == 48 && le32(ep0_in) == NET_INFO_MAGIC, "net2: a 48-byte request still gets the version 1 bytes");
-    CHECK(strncmp(net_build_id, "b200-net2 seg=", 14) == 0, "net2: build id \"%s\"", net_build_id);
+    vreq(B200_VREQ_GET_NET_INFO, 0, 64, STATE_RUNNING);
+    CHECK(ep0_in_len == 64 && ep0_in[48] == 2 && le16(ep0_in + 50) == NET_MAX_SEGMENT,
+          "v3: a 64-byte request (a version 2 host) gets bytes 0..63 unchanged");
+    CHECK(strncmp(net_build_id, NET_IMAGE_TAG " seg=", sizeof(NET_IMAGE_TAG) + 4) == 0 && strstr(net_build_id, " rel=2.3 id=") != NULL,
+          "v3: build string \"%s\"", net_build_id);
+    {
+        char want[16]; snprintf(want, sizeof want, "id=%08x", (unsigned)NET_BUILD_ID);
+        CHECK(strstr(net_build_id, want) != NULL, "v3: the string's id matches NET_INFO [64] (%s)", want);
+    }
 #else
     CHECK(le16(b + 4) == 1 && le16(b + 6) == 48 && !(le32(b + 8) & 4), "net: version 1, 48 bytes, no net2 bit");
 #endif

@@ -141,7 +141,7 @@ Version 1, bytes 0..47 (the whole reply with `B200_NET2=0`):
 | 0 | u32 magic 0x544E474D |
 | 4 | u16 version |
 | 6 | u16 length |
-| 8 | u32 features: bit 0 NCM function, bit 1 layout B, bit 2 net2 heap (bytes 48..63 present) |
+| 8 | u32 features: bit 0 NCM function, bit 1 layout B, bit 2 net2 heap (bytes 48..63 present), bit 3 build identity (bytes 64..79 present) |
 | 12 | carrier enabled |
 | 13 | data interface alt setting |
 | 14 | NCM data channels up |
@@ -169,6 +169,20 @@ Version 2 (64 bytes, net2) appends:
 | 58 / 59 | NCM IN / OUT buffers configured (16 / 17 say how many were allocated) |
 | 60 | u16 data-pair buffer size, as created |
 | 62 | u16 host max datagram size (SET_MAX_DATAGRAM_SIZE) |
+
+Version 3 (80 bytes) appends the build identity:
+
+| bytes | content |
+|---|---|
+| 64 | u32 build id: the firmware tree's git commit, first 8 hex digits as a number (`git show` finds it); 0 if not given |
+| 68 | u16 release, major << 8 \| minor: 0x0203 |
+| 70 | u16 build flags: bit 0 settings-bus thread compiled out, bit 1 watchdog also cleared from a timer, bit 2 build id given, bit 3 tree had uncommitted changes |
+| 72 | u16 NCM IN buffer size |
+| 74 | data-pair buffers per direction asked for (`NET2_DATA_BUFS`; byte 49 is what was created) |
+| 75 | 0 |
+| 76 | u32 build date, YYYYMMDD as a decimal number; 0 if not given |
+
+Earlier net2 releases (0x0200 to 0x0202) answer version 2 and carry no release word.
 
 ## Carrier gating
 
@@ -250,9 +264,17 @@ variables:
 | `NET2_DATA_BUFS` | 1 | data-pair buffers per direction on net2 |
 | `NET_MAX_SEGMENT` | 1514 | wMaxSegmentSize (1514 to 8192) |
 | `NET_NTB_OUT_MAX` | from `NET_MAX_SEGMENT` | dwNtbOutMaxSize |
+| `NET_BUILD_ID` | unset (0) | build id, 8 hex digits |
+| `NET_BUILD_DATE` | unset (0) | YYYYMMDD |
+| `NET_BUILD_DIRTY` | 0 | 1 if the tree had uncommitted changes |
+| `NET_IMAGE_TAG` | b200-net2 | first word of the image string |
 
-With `B200_NET2=1` the image contains the string "b200-net2 seg=... ntbout=... ncmin=... ncmout=... data=... sb=0
-wdt=timer" for tools that classify a hex file.
+With `B200_NET2=1` the image contains the string "<tag> seg=... ntbout=... ncmin=... ncmout=... data=... sb=0
+wdt=timer rel=2.3 id=<8 hex digits>" for tools that classify a hex file; `<tag>` is `NET_IMAGE_TAG`. To identify a
+build from git:
+
+    make NET_BUILD_ID=$(git rev-parse --short=8 HEAD) NET_BUILD_DATE=$(date +%Y%m%d) \
+         NET_BUILD_DIRTY=$(git diff --quiet HEAD && echo 0 || echo 1)
 
 ## Testing
 
@@ -291,4 +313,4 @@ Not run on hardware:
 - Layout A, full-speed and high-speed operation.
 - `NET_MAX_SEGMENT=8192` with a host MTU above 1500 (the FPGA side must accept the larger NTBs first), and
   `NET2_DATA_BUFS=2`.
-- The `NET_MAC_ADDR` option: checked offline only.
+- The `NET_MAC_ADDR` option and the build identity (version 3 reply): checked offline only.
