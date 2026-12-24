@@ -20,7 +20,19 @@
 #ifndef NET_LAYOUT_B
 #define NET_LAYOUT_B                1
 #endif
-#if NET_LAYOUT_B
+/* net3 (B200_NET3, needs B200_NET2): no vendor data pair at all. The configuration is the NCM function alone (IAD +
+ * if0 CDC comm + if1 CDC data); the 0x02 / 0x86 endpoints and PIB sockets 0 / 1 are not set up. FPGA images that
+ * still use the data pair (HostLink) cannot run on it. */
+#ifndef B200_NET3
+#define B200_NET3                   0
+#endif
+#if B200_NET3 && !B200_NET2
+#error "B200_NET3 needs B200_NET2"
+#endif
+#if B200_NET3
+#define NET_COMM_IF                 0
+#define NET_DATA_IF                 1
+#elif NET_LAYOUT_B
 #define NET_COMM_IF                 3
 #define NET_DATA_IF                 4
 #else
@@ -105,7 +117,11 @@
 #ifndef NET2_DATA_BUFS
 #define NET2_DATA_BUFS              1                           /* per direction: the AUTO minimum */
 #endif
+#if B200_NET3
+#define NET_DATA_BUFS               0                           /* no data pair */
+#else
 #define NET_DATA_BUFS               NET2_DATA_BUFS
+#endif
 #else
 #define NET_IN_BUF_COUNT            2
 #define NET_OUT_BUF_COUNT           2
@@ -139,6 +155,7 @@
 #define NET_FEATURE_LAYOUT_B        (1u << 1)                   /* interfaces 3+4 (else 1+2) */
 #define NET_FEATURE_NET2            (1u << 2)                   /* net2: NCM-first DMA heap, bytes 48..63 present */
 #define NET_FEATURE_BUILD_INFO      (1u << 3)                   /* bytes 64..79: build id, release, flags */
+#define NET_FEATURE_NO_DATA_PAIR    (1u << 5)                   /* net3: no vendor data pair (bit 4: OUT NTB bundling) */
 #define NET_GENERATION              (B200_NET2 ? 2 : 1)         /* NET_INFO [48] on net2 (the DMA heap generation) */
 
 /* Build identity (NET_INFO [64..79], version 3). The build passes NET_BUILD_ID (the firmware tree's git commit, first
@@ -154,7 +171,13 @@
 #ifndef NET_BUILD_DIRTY
 #define NET_BUILD_DIRTY             0
 #endif
+#if B200_NET3
+#define NET_FW_RELEASE              0x0300u
+#define NET_FW_RELEASE_STR          "3.0"
+#else
 #define NET_FW_RELEASE              0x0203u
+#define NET_FW_RELEASE_STR          "2.3"
+#endif
 #define NET_FWF_NO_SB               (1u << 0)                   /* settings-bus thread compiled out (2.1 on) */
 #define NET_FWF_WDT_TIMER           (1u << 1)                   /* watchdog also cleared from an RTOS timer (2.2 on) */
 #define NET_FWF_ID_SET              (1u << 2)                   /* NET_BUILD_ID was injected (else [64] is 0) */

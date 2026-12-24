@@ -265,7 +265,7 @@ int main(void)
     CHECK(b[48] == 2 && b[49] == NET2_DATA_BUFS && le16(b + 50) == NET_MAX_SEGMENT && le32(b + 52) == NET_NTB_OUT_MAX
           && le16(b + 56) == NET_OUT_BUF_SIZE && b[58] == NET_IN_BUF_COUNT && b[59] == NET_OUT_BUF_COUNT
           && le16(b + 60) == 16384 && le16(b + 62) == NET_MAX_SEGMENT, "net2: NET_INFO bytes 48..63");
-    CHECK(le32(b + 64) == NET_BUILD_ID && le16(b + 68) == 0x0203 && le16(b + 72) == NET_IN_BUF_SIZE && b[74] == NET2_DATA_BUFS
+    CHECK(le32(b + 64) == NET_BUILD_ID && le16(b + 68) == NET_FW_RELEASE && le16(b + 72) == NET_IN_BUF_SIZE && b[74] == NET_DATA_BUFS
           && b[75] == 0 && le32(b + 76) == NET_BUILD_DATE, "v3: NET_INFO bytes 64..79 (id %08x, date %u)",
           (unsigned)le32(b + 64), (unsigned)le32(b + 76));
     CHECK((le16(b + 70) & 3) == 3 && !!(le16(b + 70) & 4) == !!NET_BUILD_ID && !!(le16(b + 70) & 8) == !!NET_BUILD_DIRTY,
@@ -275,7 +275,7 @@ int main(void)
     vreq(B200_VREQ_GET_NET_INFO, 0, 64, STATE_RUNNING);
     CHECK(ep0_in_len == 64 && ep0_in[48] == 2 && le16(ep0_in + 50) == NET_MAX_SEGMENT,
           "v3: a 64-byte request (a version 2 host) gets bytes 0..63 unchanged");
-    CHECK(strncmp(net_build_id, NET_IMAGE_TAG " seg=", sizeof(NET_IMAGE_TAG) + 4) == 0 && strstr(net_build_id, " rel=2.3 id=") != NULL,
+    CHECK(strncmp(net_build_id, NET_IMAGE_TAG " seg=", sizeof(NET_IMAGE_TAG) + 4) == 0 && strstr(net_build_id, " rel=" NET_FW_RELEASE_STR " id=") != NULL,
           "v3: build string \"%s\"", net_build_id);
     {
         char want[16]; snprintf(want, sizeof want, "id=%08x", (unsigned)NET_BUILD_ID);

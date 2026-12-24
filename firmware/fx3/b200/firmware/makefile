@@ -29,6 +29,9 @@ NET_LAYOUT_B ?= 1
 # NET2_DATA_BUFS x 16 KiB per direction. NET_MAX_SEGMENT (wMaxSegmentSize, 1514 to 8192, default 1514) sets
 # dwNtbOutMaxSize unless NET_NTB_OUT_MAX is given. B200_NET2=0 builds the first net firmware (dma4's data pair).
 B200_NET2 ?= 1
+# B200_NET3=1 (default on this branch; needs B200_NET2): no vendor data pair, the configuration is the NCM function
+# alone (../NET_NOTES.md "net3"). B200_NET3=0 rebuilds net2.3.
+B200_NET3 ?= 1
 NET2_DATA_BUFS ?= 1
 NET_MAX_SEGMENT ?= 1514
 ifeq ($(B200_NET),1)
@@ -42,6 +45,9 @@ CCFLAGS += "-DNET_MAC_CHARS=$(shell echo '$(NET_MAC_ADDR)' | tr a-f A-F | sed "s
 endif
 ifeq ($(B200_NET2),1)
 CCFLAGS += -DB200_NET2=1 -DNET2_DATA_BUFS=$(NET2_DATA_BUFS) -DNET_MAX_SEGMENT=$(NET_MAX_SEGMENT)
+ifeq ($(B200_NET3),1)
+CCFLAGS += -DB200_NET3=1
+endif
 ifdef NET_NTB_OUT_MAX
 CCFLAGS += -DNET_NTB_OUT_MAX=$(NET_NTB_OUT_MAX)
 endif

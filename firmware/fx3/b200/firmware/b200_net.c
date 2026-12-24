@@ -73,16 +73,22 @@ const uint8_t net_dev_qual_desc_[] __attribute__ ((aligned (32))) =
 #define EP_FS(ep)   0x07, CY_U3P_USB_ENDPNT_DESCR, (ep), CY_U3P_USB_EP_BULK, 0x40, 0x00, 0x00
 #define VENDOR_IF(num, neps)  0x09, CY_U3P_USB_INTRFC_DESCR, (num), 0x00, (neps), 0xFF, 0x00, 0x00, 0x02
 
-#if NET_LAYOUT_B
+#if B200_NET3
+/* no vendor interfaces: the NCM function is if0 + if1 */
+#define VENDOR_PART(EP)
+#define VENDOR_LEN_SS    0
+#define VENDOR_LEN_HS    0
+#define NUM_IFS          2
+#elif NET_LAYOUT_B
 /* if0 (no endpoints), if1 (0x02), if2 (0x86): dma4's first three interfaces byte for byte */
 #define VENDOR_PART(EP)  VENDOR_IF(0, 0), VENDOR_IF(1, 1), EP(DATA_ENDPOINT_PRODUCER), \
-                         VENDOR_IF(2, 1), EP(DATA_ENDPOINT_CONSUMER)
+                         VENDOR_IF(2, 1), EP(DATA_ENDPOINT_CONSUMER),
 #define VENDOR_LEN_SS    (9 + 9 + 13 + 9 + 13)
 #define VENDOR_LEN_HS    (9 + 9 + 7 + 9 + 7)
 #define NUM_IFS          5
 #else
 /* if0: the data pair */
-#define VENDOR_PART(EP)  VENDOR_IF(0, 2), EP(DATA_ENDPOINT_PRODUCER), EP(DATA_ENDPOINT_CONSUMER)
+#define VENDOR_PART(EP)  VENDOR_IF(0, 2), EP(DATA_ENDPOINT_PRODUCER), EP(DATA_ENDPOINT_CONSUMER),
 #define VENDOR_LEN_SS    (9 + 13 + 13)
 #define VENDOR_LEN_HS    (9 + 7 + 7)
 #define NUM_IFS          3
@@ -117,7 +123,7 @@ const uint8_t net_dev_qual_desc_[] __attribute__ ((aligned (32))) =
 const uint8_t net_usb_ss_config_desc[] __attribute__ ((aligned (32))) =
 {
     CFG_HDR(CFG_LEN_SS),
-    VENDOR_PART(EP_SS),
+    VENDOR_PART(EP_SS)
     NCM_IAD, NCM_COMM_IFD, NCM_FUNCTIONAL,
     NCM_NOTIFY_EP(0x08), NCM_NOTIFY_COMP,               /* 2^(8-1) x 125 us = 16 ms */
     NCM_DATA_IFDS,
@@ -128,7 +134,7 @@ const uint8_t net_usb_ss_config_desc[] __attribute__ ((aligned (32))) =
 const uint8_t net_usb_hs_config_desc[] __attribute__ ((aligned (32))) =
 {
     CFG_HDR(CFG_LEN_HS),
-    VENDOR_PART(EP_HS),
+    VENDOR_PART(EP_HS)
     NCM_IAD, NCM_COMM_IFD, NCM_FUNCTIONAL,
     NCM_NOTIFY_EP(0x08),                                /* 16 ms */
     NCM_DATA_IFDS,
@@ -139,7 +145,7 @@ const uint8_t net_usb_hs_config_desc[] __attribute__ ((aligned (32))) =
 const uint8_t net_usb_fs_config_desc[] __attribute__ ((aligned (32))) =
 {
     CFG_HDR(CFG_LEN_HS),
-    VENDOR_PART(EP_FS),
+    VENDOR_PART(EP_FS)
     NCM_IAD, NCM_COMM_IFD, NCM_FUNCTIONAL,
     NCM_NOTIFY_EP(0x10),                                /* 16 ms (frames) */
     NCM_DATA_IFDS,
@@ -203,7 +209,7 @@ static void chk(CyU3PReturnStatus_t s) { if (s != CY_U3P_SUCCESS) n_dma_err++; }
 #endif
 const char net_build_id[] __attribute__ ((used, aligned (4))) =
     NET_IMAGE_TAG " seg=" NET_STR(NET_MAX_SEGMENT) " ntbout=" NET_STR(NET_NTB_OUT_MAX) " ncmin=" NET_STR(NET_IN_BUF_COUNT)
-    " ncmout=" NET_STR(NET_OUT_BUF_COUNT) " data=" NET_STR(NET2_DATA_BUFS) " sb=0 wdt=timer rel=2.3 id=" NET_BUILD_ID_HEX;
+    " ncmout=" NET_STR(NET_OUT_BUF_COUNT) " data=" NET_STR(NET_DATA_BUFS) " sb=0 wdt=timer rel=" NET_FW_RELEASE_STR " id=" NET_BUILD_ID_HEX;
 static uint16_t data_pair_count, data_pair_size;
 
 void net_note_data_pair(uint16_t count, uint16_t size)
@@ -586,7 +592,8 @@ CyBool_t net_vreq(uint8_t bRequest, uint16_t wValue, uint16_t wIndex, uint16_t w
         put32(info + 0, NET_INFO_MAGIC);
         put16(info + 4, NET_INFO_VERSION);
         put16(info + 6, NET_INFO_LEN);
-        put32(info + 8, NET_FEATURE_NCM | (NET_LAYOUT_B ? NET_FEATURE_LAYOUT_B : 0) | (B200_NET2 ? NET_FEATURE_NET2 | NET_FEATURE_BUILD_INFO : 0));
+        put32(info + 8, NET_FEATURE_NCM | (NET_LAYOUT_B ? NET_FEATURE_LAYOUT_B : 0) | (B200_NET2 ? NET_FEATURE_NET2 | NET_FEATURE_BUILD_INFO : 0)
+                           | (B200_NET3 ? NET_FEATURE_NO_DATA_PAIR : 0));
         info[12] = carrier_en; info[13] = ncm_alt; info[14] = data_up; info[15] = out_armed;
         info[16] = in_bufs; info[17] = out_bufs; info[18] = last_drop; info[19] = insize_bad;
         put32(info + 20, n_enables); put32(info + 24, n_drops); put32(info + 28, n_setintf);
@@ -605,7 +612,7 @@ CyBool_t net_vreq(uint8_t bRequest, uint16_t wValue, uint16_t wIndex, uint16_t w
          * buffers per direction asked (build constant; [49] is what was created), [75] u8 0, [76] u32 build date
          * YYYYMMDD (0 = not injected). features bit 3 says these are present. */
         put32(info + 64, NET_BUILD_ID); put16(info + 68, NET_FW_RELEASE); put16(info + 70, NET_FW_FLAGS);
-        put16(info + 72, NET_IN_BUF_SIZE); info[74] = NET2_DATA_BUFS; info[75] = 0; put32(info + 76, NET_BUILD_DATE);
+        put16(info + 72, NET_IN_BUF_SIZE); info[74] = NET_DATA_BUFS; info[75] = 0; put32(info + 76, NET_BUILD_DATE);
 #endif
         UNLOCK_NET();
         if (len > wLength) len = wLength;

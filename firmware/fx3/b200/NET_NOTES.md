@@ -314,3 +314,13 @@ Not run on hardware:
 - `NET_MAX_SEGMENT=8192` with a host MTU above 1500 (the FPGA side must accept the larger NTBs first), and
   `NET2_DATA_BUFS=2`.
 - The `NET_MAC_ADDR` option and the build identity (version 3 reply): checked offline only.
+
+## net3: no vendor data pair (B200_NET3)
+
+`make B200_NET3=1` (the default on this branch; needs B200_NET2) drops the vendor data pair: no interfaces holding
+EP 0x02 / 0x86, no DMA channels from or to PIB sockets 0 / 1, and none of the paths that reset, flush or clear them.
+The configuration is the NCM function alone: IAD, if0 CDC communications, if1 CDC data (alt 0 empty, alt 1 the bulk
+pair 0x04 / 0x88). An FPGA image that still writes or reads GPIF threads 0 / 1 gets no socket behind them, so images
+that use the data pair cannot run on this firmware. The 32 KiB the data pair held stay free (NET_IN_BUF_COUNT=6 would
+use them for NCM IN). GET_NET_INFO reports release 0x0300, feature bit 5 (no data pair), and 0 data-pair buffers in
+[49] / [60] / [74]. `B200_NET3=0` rebuilds net2.3.

@@ -19,7 +19,7 @@ NET2D2_ELF ?= $(BUILDS)/b-net2d2/firmware/b200_main.elf
 NET2S8K_ELF ?= $(BUILDS)/b-net2s8k/firmware/b200_main.elf
 
 all: $(OUT)/test_net_logic_A $(OUT)/test_net_logic_B $(OUT)/test_net2_logic_B $(OUT)/test_net2_logic_B2 $(OUT)/test_net2_logic_B8k \
-     $(OUT)/test_net23_logic_id
+     $(OUT)/test_net23_logic_id $(OUT)/test_net3_logic
 
 $(OUT)/test_net_logic_A: test_net_logic.c ../firmware/b200_net.c ../firmware/b200_net.h ../firmware/b200_const.h | $(OUT)
 	$(CC) $(CFLAGS) -DNET_LAYOUT_B=0 $(INC) -o $@ test_net_logic.c ../firmware/b200_net.c
@@ -37,6 +37,9 @@ $(OUT)/test_net2_logic_B8k: $(NET2_SRC) | $(OUT)
 $(OUT)/test_net23_logic_id: $(NET2_SRC) | $(OUT)
 	$(CC) $(CFLAGS) -DNET_LAYOUT_B=1 -DB200_NET2=1 -DNET2_DATA_BUFS=1 -DNET_BUILD_ID=0x1234abcdu '-DNET_BUILD_ID_HEX="1234abcd"' \
 	    -DNET_BUILD_DATE=20261224u -DNET_BUILD_DIRTY=1 $(INC) -o $@ test_net_logic.c ../firmware/b200_net.c
+# net3: no vendor data pair, the NCM function is if0 + if1
+$(OUT)/test_net3_logic: $(NET2_SRC) | $(OUT)
+	$(CC) $(CFLAGS) -DNET_LAYOUT_B=1 -DB200_NET2=1 -DB200_NET3=1 $(INC) -o $@ test_net_logic.c ../firmware/b200_net.c
 $(OUT):
 	mkdir -p $@
 
@@ -47,6 +50,7 @@ check: all
 	$(OUT)/test_net2_logic_B2
 	$(OUT)/test_net2_logic_B8k
 	$(OUT)/test_net23_logic_id
+	$(OUT)/test_net3_logic
 	if [ -f $(NET_ELF) ]; then python3 -I test_net_desc.py $(NET_ELF) $(DMA4_ELF) --layout A; fi
 	if [ -f $(NETB_ELF) ]; then python3 -I test_net_desc.py $(NETB_ELF) $(DMA4_ELF) --layout B; fi
 	if [ -f $(NET2_ELF) ]; then python3 -I test_net_desc.py $(NET2_ELF) $(DMA4_ELF) --layout B --vs-net $(NETB_ELF); fi

@@ -37,6 +37,14 @@
 #include "b200_net.h"
 #endif
 
+/* The vendor data pair (EP 0x02 / 0x86, PIB sockets 0 / 1): every build has it except net3 (B200_NET3), whose FPGA
+ * images carry everything on the CDC-NCM function. */
+#if B200_NET && B200_NET3
+#define HAVE_DATA_PAIR 0
+#else
+#define HAVE_DATA_PAIR 1
+#endif
+
 #define STATIC_SAVER static // Save stack space for variables in a non-re-entrant function (e.g. USB setup callback)
 
 /*
@@ -149,8 +157,10 @@
 #pragma message "----------------------"
 
 /* Declare global & static fields for our bit-bang application. */
+#if HAVE_DATA_PAIR
 static CyU3PDmaChannel data_cons_to_prod_chan_handle;
 static CyU3PDmaChannel data_prod_to_cons_chan_handle;
+#endif
 
 #if !B200_NET
 static CyU3PDmaChannel ctrl_cons_to_prod_chan_handle;
@@ -730,8 +740,10 @@ void b200_fw_stop(void) {
     g_app_running = CyFalse;
 
     /* Flush the endpoint memory */
+#if HAVE_DATA_PAIR
     CyU3PUsbFlushEp(DATA_ENDPOINT_PRODUCER);
     CyU3PUsbFlushEp(DATA_ENDPOINT_CONSUMER);
+#endif
 #if !B200_NET
     CyU3PUsbFlushEp(CTRL_ENDPOINT_PRODUCER);
     CyU3PUsbFlushEp(CTRL_ENDPOINT_CONSUMER);
@@ -739,16 +751,20 @@ void b200_fw_stop(void) {
 
     /* Reset the DMA channels */
     // SDK 1.3 known issue #1 - probably not necessary since Destroy is next, but just in case
+#if HAVE_DATA_PAIR
     CyU3PDmaChannelReset(&data_cons_to_prod_chan_handle);
     CyU3PDmaChannelReset(&data_prod_to_cons_chan_handle);
+#endif
 #if !B200_NET
     CyU3PDmaChannelReset(&ctrl_cons_to_prod_chan_handle);
     CyU3PDmaChannelReset(&ctrl_prod_to_cons_chan_handle);
 #endif
 
     /* Destroy the DMA channels */
+#if HAVE_DATA_PAIR
     CyU3PDmaChannelDestroy(&data_cons_to_prod_chan_handle);
     CyU3PDmaChannelDestroy(&data_prod_to_cons_chan_handle);
+#endif
 #if !B200_NET
     CyU3PDmaChannelDestroy(&ctrl_cons_to_prod_chan_handle);
     CyU3PDmaChannelDestroy(&ctrl_prod_to_cons_chan_handle);
@@ -759,8 +775,10 @@ void b200_fw_stop(void) {
             sizeof(usb_endpoint_config));
     usb_endpoint_config.enable = CyFalse;
 
+#if HAVE_DATA_PAIR
     CyU3PSetEpConfig(DATA_ENDPOINT_PRODUCER, &usb_endpoint_config);
     CyU3PSetEpConfig(DATA_ENDPOINT_CONSUMER, &usb_endpoint_config);
+#endif
 #if B200_NET
     /* the NCM function: notification endpoint, 0x04 / 0x88 and their channels */
     net_fw_stop();
@@ -781,24 +799,30 @@ void reset_gpif(void) {
     CyU3PGpifDisable(/*CyTrue*/CyFalse);
 
     /* Reset the DMA channels */
+#if HAVE_DATA_PAIR
     CyU3PDmaChannelReset(&data_cons_to_prod_chan_handle);
     CyU3PDmaChannelReset(&data_prod_to_cons_chan_handle);
+#endif
 #if !B200_NET
     CyU3PDmaChannelReset(&ctrl_cons_to_prod_chan_handle);
     CyU3PDmaChannelReset(&ctrl_prod_to_cons_chan_handle);
 #endif
 
     /* Reset the DMA transfers */
+#if HAVE_DATA_PAIR
     CyU3PDmaChannelSetXfer(&data_cons_to_prod_chan_handle, DMA_SIZE_INFINITE);
     CyU3PDmaChannelSetXfer(&data_prod_to_cons_chan_handle, DMA_SIZE_INFINITE);
+#endif
 #if !B200_NET
     CyU3PDmaChannelSetXfer(&ctrl_cons_to_prod_chan_handle, DMA_SIZE_INFINITE);
     CyU3PDmaChannelSetXfer(&ctrl_prod_to_cons_chan_handle, DMA_SIZE_INFINITE);
 #endif
 
     /* Flush the USB endpoints */
+#if HAVE_DATA_PAIR
     CyU3PUsbFlushEp(DATA_ENDPOINT_PRODUCER);
     CyU3PUsbFlushEp(DATA_ENDPOINT_CONSUMER);
+#endif
 #if B200_NET
     /* NCM: carrier off, OUT held and emptied, IN emptied and restarted (never re-arms OUT) */
     net_gpif_reset();
@@ -1259,6 +1283,7 @@ void b200_fw_start(void) {
 
     msg("[DMA] Transfer override: %s", (g_config.manual_dma ? "manual" : "auto"));
 
+#if HAVE_DATA_PAIR
     /*************************************************************************
      * Slave FIFO Data DMA Channel Configuration
      *************************************************************************/
@@ -1379,10 +1404,14 @@ CY_U3P_DMA_CB_CONS_SUSP |   // For 'CyU3PDmaChannelSetSuspend' below
     /* Set DMA channel transfer size. */
     CyU3PDmaChannelSetXfer(&data_cons_to_prod_chan_handle, DMA_SIZE_INFINITE);
     CyU3PDmaChannelSetXfer(&data_prod_to_cons_chan_handle, DMA_SIZE_INFINITE);
+#else
+    (void)data_buffer_count; (void)data_buffer_size_to_host; (void)data_buffer_size_from_host; (void)dma_channel_config;
+    (void)max_packet_size; (void)usb_endpoint_config;
+#endif // HAVE_DATA_PAIR
 
 
 #if B200_NET
-#if B200_NET2
+#if B200_NET2 && HAVE_DATA_PAIR
     net_note_data_pair(data_buffer_count, data_buffer_size);
 #endif
     /* The ctrl pair belongs to the CDC-NCM function: only its notification endpoint exists until the host selects
@@ -1666,6 +1695,7 @@ CyBool_t usb_setup_callback(uint32_t data0, uint32_t data1) {
                 && (bRequest == CY_U3P_USB_SC_CLEAR_FEATURE)
                 && (wValue == CY_U3P_USBX_FS_EP_HALT)) {
             if(g_app_running) {
+#if HAVE_DATA_PAIR
                 if(wIndex == DATA_ENDPOINT_PRODUCER)  {
                     CyU3PDmaChannelReset(&data_cons_to_prod_chan_handle);
                     CyU3PUsbFlushEp(DATA_ENDPOINT_PRODUCER);
@@ -1691,6 +1721,7 @@ CyBool_t usb_setup_callback(uint32_t data0, uint32_t data1) {
 
                     msg("Clear DATA_ENDPOINT_CONSUMER");
                 }
+#endif // HAVE_DATA_PAIR
 
 #if B200_NET
                 /* 0x04 / 0x88 / the notification endpoint: only the NCM channel concerned is reset */
@@ -1984,6 +2015,7 @@ CyBool_t usb_setup_callback(uint32_t data0, uint32_t data1) {
                 //CyU3PDmaSocketDisable(DATA_RX_PPORT_SOCKET);
 
                 //CyU3PDmaChannelReset(&data_cons_to_prod_chan_handle);
+#if HAVE_DATA_PAIR
                 if (CyU3PDmaChannelReset(&data_prod_to_cons_chan_handle) != CY_U3P_SUCCESS)
                 {
                     msg("! CyU3PDmaChannelReset");
@@ -1996,6 +2028,7 @@ CyBool_t usb_setup_callback(uint32_t data0, uint32_t data1) {
                 //CyU3PDmaChannelSetXfer(&data_cons_to_prod_chan_handle, DMA_SIZE_INFINITE);
                 //CyU3PDmaSocketEnable(DATA_RX_PPORT_SOCKET);
                 CyU3PDmaChannelSetXfer(&data_prod_to_cons_chan_handle, DMA_SIZE_INFINITE);
+#endif // HAVE_DATA_PAIR
 
                 //CyU3PUsbResetEndpointMemories();
 
