@@ -2158,10 +2158,11 @@ CyBool_t lpm_request_callback(CyU3PUsbLinkPowerMode link_mode) {
 /* Callback function to check for PIB ERROR*/
 void gpif_error_cb(CyU3PPibIntrType cbType, uint16_t cbArg)
 {
+    int quiet = 0;      /* skip the log messages, never the counters */
 #if B200_NET
     static uint32_t n_pib;
     net_stat_pib(cbArg);
-    if (net_stat_quiet(++n_pib)) return;    /* counted; formatted only the first few times */
+    quiet = net_stat_quiet(++n_pib);        /* counted; formatted only the first few times */
 #endif
     if (cbType==CYU3P_PIB_INTR_ERROR)
     {
@@ -2170,34 +2171,34 @@ void gpif_error_cb(CyU3PPibIntrType cbType, uint16_t cbArg)
             case CYU3P_PIB_ERR_NONE:
                 break;
             case CYU3P_PIB_ERR_THR0_WR_OVERRUN:
-                msg("CYU3P_PIB_ERR_THR0_WR_OVERRUN");
+                if (!quiet) msg("CYU3P_PIB_ERR_THR0_WR_OVERRUN");
                 break;
             case CYU3P_PIB_ERR_THR1_WR_OVERRUN:
-                msg("CYU3P_PIB_ERR_THR1_WR_OVERRUN");
+                if (!quiet) msg("CYU3P_PIB_ERR_THR1_WR_OVERRUN");
                 break;
             case CYU3P_PIB_ERR_THR2_WR_OVERRUN:
-                msg("CYU3P_PIB_ERR_THR2_WR_OVERRUN");
+                if (!quiet) msg("CYU3P_PIB_ERR_THR2_WR_OVERRUN");
                 break;
             case CYU3P_PIB_ERR_THR3_WR_OVERRUN:
-                msg("CYU3P_PIB_ERR_THR3_WR_OVERRUN");
+                if (!quiet) msg("CYU3P_PIB_ERR_THR3_WR_OVERRUN");
                 break;
             case CYU3P_PIB_ERR_THR0_RD_UNDERRUN:
-                msg("CYU3P_PIB_ERR_THR0_RD_UNDERRUN");
+                if (!quiet) msg("CYU3P_PIB_ERR_THR0_RD_UNDERRUN");
                 break;
             case CYU3P_PIB_ERR_THR1_RD_UNDERRUN:
-                msg("CYU3P_PIB_ERR_THR1_RD_UNDERRUN");
+                if (!quiet) msg("CYU3P_PIB_ERR_THR1_RD_UNDERRUN");
                 break;
             case CYU3P_PIB_ERR_THR2_RD_UNDERRUN:
-                msg("CYU3P_PIB_ERR_THR2_RD_UNDERRUN");
+                if (!quiet) msg("CYU3P_PIB_ERR_THR2_RD_UNDERRUN");
                 break;
             case CYU3P_PIB_ERR_THR3_RD_UNDERRUN:
-                msg("CYU3P_PIB_ERR_THR3_RD_UNDERRUN");
+                if (!quiet) msg("CYU3P_PIB_ERR_THR3_RD_UNDERRUN");
                 break;
             case CYU3P_PIB_ERR_THR0_ADAP_UNDERRUN:
-                msg("CYU3P_PIB_ERR_THR0_ADAP_UNDERRUN");
+                if (!quiet) msg("CYU3P_PIB_ERR_THR0_ADAP_UNDERRUN");
                 break;
             case CYU3P_PIB_ERR_THR1_ADAP_OVERRUN:
-                msg("CYU3P_PIB_ERR_THR1_ADAP_OVERRUN");
+                if (!quiet) msg("CYU3P_PIB_ERR_THR1_ADAP_OVERRUN");
                 break;
             // FIXME: Other threads
             case CYU3P_PIB_ERR_THR1_SCK_INACTIVE:
@@ -2205,7 +2206,7 @@ void gpif_error_cb(CyU3PPibIntrType cbType, uint16_t cbArg)
                 ++g_counters.pib_counters[1].socket_inactive;   // UNSYNC'd
                 break;
             default:
-                msg("Unknown CYU3P_PIB_ERR %i", CYU3P_GET_PIB_ERROR_TYPE(cbArg));
+                if (!quiet) msg("Unknown CYU3P_PIB_ERR %i", CYU3P_GET_PIB_ERROR_TYPE(cbArg));
                 break;
         }
 
@@ -2215,29 +2216,29 @@ void gpif_error_cb(CyU3PPibIntrType cbType, uint16_t cbArg)
                 //msg("CYU3P_GPIF_ERR_NONE");
                 break;
             case CYU3P_GPIF_ERR_INADDR_OVERWRITE: /**< Content of INGRESS_ADDR register is overwritten before read. */
-                msg("CYU3P_GPIF_ERR_INADDR_OVERWRITE");
+                if (!quiet) msg("CYU3P_GPIF_ERR_INADDR_OVERWRITE");
                 break;
             case CYU3P_GPIF_ERR_EGADDR_INVALID:   /**< Attempt to read EGRESS_ADDR register before it is written to. */
-                msg("CYU3P_GPIF_ERR_EGADDR_INVALID");
+                if (!quiet) msg("CYU3P_GPIF_ERR_EGADDR_INVALID");
                 break;
             case CYU3P_GPIF_ERR_DATA_READ_ERR:    /**< Read from DMA data thread which is not ready. */
-                msg("CYU3P_GPIF_ERR_DATA_READ_ERR");
+                if (!quiet) msg("CYU3P_GPIF_ERR_DATA_READ_ERR");
                 break;
             case CYU3P_GPIF_ERR_DATA_WRITE_ERR:   /**< Write to DMA data thread which is not ready. */
-                msg("CYU3P_GPIF_ERR_DATA_WRITE_ERR");
+                if (!quiet) msg("CYU3P_GPIF_ERR_DATA_WRITE_ERR");
                 break;
             case CYU3P_GPIF_ERR_ADDR_READ_ERR:    /**< Read from DMA address thread which is not ready. */
-                msg("CYU3P_GPIF_ERR_ADDR_READ_ERR");
+                if (!quiet) msg("CYU3P_GPIF_ERR_ADDR_READ_ERR");
                 break;
             case CYU3P_GPIF_ERR_ADDR_WRITE_ERR:   /**< Write to DMA address thread which is not ready. */
-                msg("CYU3P_GPIF_ERR_ADDR_WRITE_ERR");
+                if (!quiet) msg("CYU3P_GPIF_ERR_ADDR_WRITE_ERR");
                 break;
             case CYU3P_GPIF_ERR_INVALID_STATE:    /**< GPIF state machine has reached an invalid state. */
                 //msg("CYU3P_GPIF_ERR_INVALID_STATE");
                 ++g_counters.invalid_gpif_state;    // UNSYNC'd
                 break;
             default:
-                msg("Unknown CYU3P_GPIF_ERR %i", CYU3P_GET_GPIF_ERROR_TYPE(cbArg));
+                if (!quiet) msg("Unknown CYU3P_GPIF_ERR %i", CYU3P_GET_GPIF_ERROR_TYPE(cbArg));
                 break;
         }
     }

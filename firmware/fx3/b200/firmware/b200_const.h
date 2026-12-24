@@ -79,8 +79,8 @@
 #if B200_NET
 /* net firmware only (b200_net.c); the vendor-only firmware stalls both */
 #define B200_VREQ_GET_NET_INFO          (uint8_t)(0x85)   /* IN: NET_INFO_LEN bytes, magic NET_INFO_MAGIC (b200_net.h) */
-#define B200_VREQ_SET_NET_CARRIER       (uint8_t)(0x86)
-#define B200_VREQ_GET_NET_STATS         (uint8_t)(0x87)   /* IN: NET_STATS_LEN bytes, magic NET_STATS_MAGIC (b200_net.h) */   /* OUT, no data: wValue 1 carrier on, 0 off */
+#define B200_VREQ_SET_NET_CARRIER       (uint8_t)(0x86)   /* OUT, no data: wValue 1 carrier on, 0 off */
+#define B200_VREQ_GET_NET_STATS         (uint8_t)(0x87)   /* IN: NET_STATS_LEN bytes, magic NET_STATS_MAGIC (b200_net.h) */
 #endif
 #define B200_VREQ_RESET_DEVICE          (uint8_t)(0x99)
 #define B200_VREQ_EEPROM_WRITE          (uint8_t)(0xBA)
