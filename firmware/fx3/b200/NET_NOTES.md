@@ -381,13 +381,26 @@ that set it; nothing else in the ROM checking the image on a warm boot.
 With the vendor requests gone, the firmware's identity is in the iInterface strings of the DFU alternates (string
 indexes 5 and 6), which any USB lister prints without opening the device (`dfu-util -l`, `lsusb -v`):
 
-    alt 0  "FPGA bitstream"
-    alt 1  "FX3 firmware <NET_IMAGE_TAG> rel=3.0 id=<build id> date=<YYYYMMDD>[ dirty] part=CYUSB3014 sdk=1.3.5 sysclk=403200000 feat=0x2f"
+    alt 0  "FPGA bitstream"                                            (no image known to run)
+           "FPGA bitstream running hash=<8 hex> bytes=<n>"            (after a DFU load reached DONE + GPIF)
+    alt 1  "FX3 firmware <NET_IMAGE_TAG> rel=3.0 id=<build id> date=<YYYYMMDD>[ dirty] part=CYUSB3014 sdk=1.3.5 sysclk=403200000 feat=0x6f"
 
 The tag, release, build id and date are the image string's (GET_NET_INFO before); part, SDK and SYS_CLK are what
-GET_PART_INFO returned; `feat` is GET_NET_INFO's feature word, low byte, in hex (0x2f on net3: NCM, layout B, net2
-heap, build info, bit 5 no vendor data pair). The string is built at start-up (at most 126 characters). Hosts identify a running net3
+GET_PART_INFO returned; `feat` is GET_NET_INFO's feature word, low byte, in hex (0x6f on net3: NCM, layout B, net2
+heap, build info, bit 5 no vendor data pair, bit 6 alternate 0 names the running bitstream). The string is built at start-up (at most 126 characters). Hosts identify a running net3
 firmware by it: the build id equals the one in the image string of the .hex it was built with.
+
+**Which bitstream runs** (alternate 0's name). The vendor builds kept a host-supplied hash (SET_FPGA_HASH /
+GET_FPGA_HASH) so a host could skip loading an image that already runs. net3 computes that same hash itself, UHD's
+`generate_hash` (boost hash_combine over the file's bytes as signed chars), over every byte of the alternate 0 download,
+padding after DONE included, so it equals the hash of the file sent. When manifestation completes (DONE, GPIF running)
+alternate 0's name becomes `FPGA bitstream running hash=<8 hex> bytes=<n>` (feature bit 6 in alternate 1's `feat`
+tells a host that the plain `FPGA bitstream` means "nothing known to run", not an older net3 build that never names); it goes back to `FPGA bitstream` when the
+next download begins (whatever its outcome) and at every firmware start (an FX3 reset or an alternate 1 jump forgets
+it, though the FPGA may still be configured: the host then loads again, which is safe). The driver keeps the string's
+pointer, so the next GET_DESCRIPTOR returns the new name; it is changed only on the USB thread, which also serves
+GET_DESCRIPTOR. What it cannot see: the FPGA losing its configuration by other means (JTAG, a supply dip on the FPGA
+alone); a host should still check that the image answers before trusting it.
 
 ### DFU_DETACH: back to the boot ROM
 

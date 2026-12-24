@@ -58,6 +58,18 @@ uint8_t *dfu_hook_stage_alloc(uint32_t *size)
     return pool[pool_used++];
 }
 void dfu_hook_stage_release(void) { releases++; pool_used = 0; }
+/* alternate 0's name (dfu_hook_fpga_loaded) */
+static int loaded_calls, loaded_running = -1; static uint32_t loaded_hash, loaded_bytes;
+void dfu_hook_fpga_loaded(int running, uint32_t hash, uint32_t bytes)
+{
+    loaded_calls++; loaded_running = running; loaded_hash = hash; loaded_bytes = bytes;
+}
+/* the host's reference (b2xx-host xport.c xp_hash_bytes = UHD generate_hash) */
+static uint32_t ref_hash(uint32_t h, const uint8_t *p, long n)
+{
+    while (n-- > 0) { uint32_t c = (uint32_t)(int32_t)(int8_t)*p++; h ^= c + 0x9e3779b9u + (h << 6) + (h >> 2); }
+    return h;
+}
 static int rom_resets, rom_after_ack;
 void dfu_hook_reset_to_rom(void) { rom_resets++; rom_after_ack = ep0_ack; }
 void dfu_hook_fw_manifest(const dfu_seg_t *segs, int n, uint32_t entry)
@@ -128,8 +140,15 @@ int main(void)
     s = getstatus(&status, &poll);
     CHECK(s == DFU_ST_IDLE && status == DFU_OK && poll == 0, "GETSTATUS idle: OK, poll 0");
 
+    {
+        static const uint8_t v[4] = { 0x00, 0xff, 0x80, 0x7f };
+        CHECK(ref_hash(0, v, 4) == 0x484d52ecu, "reference hash vector (signed chars): %08x", ref_hash(0, v, 4));
+    }
+
     /* --- a bitstream download --- */
+    loaded_running = 1;
     CHECK(dnload(0, blk, DFU_XFER_SIZE) && fpga_begins == 1 && !ep0_stall, "block 0 starts an FPGA session");
+    CHECK(loaded_calls == 1 && loaded_running == 0, "a download beginning clears alternate 0's image");
     CHECK(getstate() == DFU_ST_DNLOAD_SYNC, "dfuDNLOAD-SYNC after a block");
     s = getstatus(&status, &poll);
     CHECK(s == DFU_ST_DNBUSY && poll == DFU_POLL_FPGA_WAIT && fpga_bytes == 0, "INIT_B pending: dfuDNBUSY, poll %u", poll);
@@ -155,9 +174,18 @@ int main(void)
     CHECK(getstate() == DFU_ST_MANIFEST_SYNC, "dfuMANIFEST-SYNC");
     s = getstatus(&status, &poll);
     CHECK(s == DFU_ST_MANIFEST && poll == DFU_POLL_FPGA_MANIFEST, "GPIF not up yet: dfuMANIFEST, poll %u", poll);
+    CHECK(loaded_calls == 1 && loaded_running == 0, "no image named before GPIF runs");
     fpga_phase = DFU_FPGA_RUNNING;
     s = getstatus(&status, &poll);
     CHECK(s == DFU_ST_IDLE && status == DFU_OK, "FPGA running: back to dfuIDLE (manifestation tolerant)");
+    {
+        uint32_t h = 0;
+        for (i = 0; i < 4; i++) h = ref_hash(h, blk, DFU_XFER_SIZE);
+        h = ref_hash(h, blk, 100); h = ref_hash(h, blk, 64);
+        CHECK(loaded_calls == 2 && loaded_running == 1 && loaded_hash == h && loaded_bytes == 4L * DFU_XFER_SIZE + 164,
+              "running: alternate 0 names the hash of every byte sent, padding included (%08x vs %08x, %u bytes)",
+              loaded_hash, h, loaded_bytes);
+    }
     CHECK(getstate() == DFU_ST_IDLE, "GETSTATE idle");
 
     /* --- DONE never rises --- */
@@ -167,6 +195,7 @@ int main(void)
     fpga_phase = DFU_FPGA_FAILED; fpga_why = DFU_ERR_NOTDONE;
     s = getstatus(&status, NULL);
     CHECK(s == DFU_ST_ERROR && status == DFU_ERR_NOTDONE, "no DONE: dfuERROR errNOTDONE");
+    CHECK(loaded_calls == 3 && loaded_running == 0, "a failed load leaves alternate 0 naming no image");
     CHECK(dnload(0, blk, 64) && ep0_stall == 1 && getstate() == DFU_ST_ERROR, "DNLOAD in dfuERROR stalled");
     s = getstatus(&status, NULL);
     CHECK(s == DFU_ST_ERROR && status == DFU_ERR_NOTDONE, "the first error is kept");
@@ -250,7 +279,7 @@ int main(void)
     /* --- alternate 1: firmware image --- */
     {
         static const uint32_t A[] = { 0x200, 0x40003000, 0x40038000 }, W[] = { 700, 3000, 300 };
-        int sent, n, blk_no;
+        int sent, n, blk_no, lc = loaded_calls;
         dfu_setintf(DFU_IF, DFU_ALT_FW);
         i = fpga_begins;
         make_img(A, W, 3, 0x40003100, 0);
@@ -261,6 +290,7 @@ int main(void)
             if (s != DFU_ST_DNLOAD_IDLE) break;
         }
         CHECK(s == DFU_ST_DNLOAD_IDLE && status == DFU_OK && fpga_begins == i, "image downloaded (%d bytes), no FPGA session", img_len);
+        CHECK(loaded_calls == lc, "a firmware download leaves alternate 0's name alone");
         CHECK(segs_match(A, W, 3) && pool_used > 1, "staged segments hold every record word (%d chunks)", pool_used);
         CHECK(manifests == 0, "nothing copied before manifestation");
         req(OUT_IF, DFU_DNLOAD, (uint16_t)blk_no, 0);

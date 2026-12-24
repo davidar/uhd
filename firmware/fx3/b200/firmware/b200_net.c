@@ -222,7 +222,7 @@ static void chk(CyU3PReturnStatus_t s) { if (s != CY_U3P_SUCCESS) n_dma_err++; }
 
 /* GET_NET_INFO [8] features (vendor builds); net3 names them in the DFU firmware alternate instead ("feat=0x..") */
 #define NET_FEATURES    (NET_FEATURE_NCM | (NET_LAYOUT_B ? NET_FEATURE_LAYOUT_B : 0) \
-                         | (B200_NET2 ? NET_FEATURE_NET2 | NET_FEATURE_BUILD_INFO : 0) | (B200_NET3 ? NET_FEATURE_NO_DATA_PAIR : 0))
+                         | (B200_NET2 ? NET_FEATURE_NET2 | NET_FEATURE_BUILD_INFO : 0) | (B200_NET3 ? NET_FEATURE_NO_DATA_PAIR | NET_FEATURE_DFU_FPGA_NAME : 0))
 
 #if B200_NET2
 /* In the image's read-only data: host tools tell a net2 hex from a net hex without loading it (the running firmware
@@ -260,12 +260,12 @@ const uint8_t *net_dev_qual_desc(void) { return net_dev_qual_desc_; }
 
 #if B200_NET3
 /* The DFU alternates' names (iInterface), which `dfu-util -l` and any USB lister print without opening anything:
- * alternate 0 "FPGA bitstream", alternate 1 the running firmware's identity: the image string's tag, release, build id
- * and date, the silicon (part, SDK, SYS_CLK) that GET_PART_INFO used to report, and the feature bits GET_NET_INFO
- * reported. Built at start-up (the part number and SYS_CLK are read from the chip). At most 126 characters (a string
- * descriptor is at most 255 bytes). */
+ * alternate 0 "FPGA bitstream" (+ the running image's hash: net_dfu_fpga_loaded), alternate 1 the running firmware's
+ * identity: the image string's tag, release, build id and date, the silicon (part, SDK, SYS_CLK) that GET_PART_INFO
+ * used to report, and the feature bits GET_NET_INFO reported. Built at start-up (the part number and SYS_CLK are read
+ * from the chip). At most 126 characters (a string descriptor is at most 255 bytes). */
 #include "cyfxversion.h"
-static uint8_t dfu_fpga_str[2 + 2 * 14] __attribute__ ((aligned (32)));
+static uint8_t dfu_fpga_str[2 + 2 * 64] __attribute__ ((aligned (32)));
 static uint8_t dfu_fw_str[2 + 2 * 126] __attribute__ ((aligned (32)));
 
 static int put_str(char *o, int n, int cap, const char *t) { while (*t && n < cap) o[n++] = *t++; return n; }
@@ -288,15 +288,32 @@ static void utf16_desc(uint8_t *desc, const char *a, int n)
     for (i = 0; i < n; i++) { desc[2 + 2 * i] = (uint8_t)a[i]; desc[3 + 2 * i] = 0; }
 }
 
+/* Alternate 0's name: "FPGA bitstream" while no image is known to run (start-up, a download in progress or failed),
+ * "FPGA bitstream running hash=<8 hex> bytes=<n>" once a DFU download has reached DONE and GPIF runs: the hash is the
+ * one the B200 host computes for an image file (UHD generate_hash), so a host compares it with its file's to skip
+ * loading an image that already runs. The driver keeps the descriptor's pointer (CyU3PUsbSetDesc copies nothing), so
+ * the next GET_DESCRIPTOR returns the new name; DFU requests and GET_DESCRIPTOR are both served on the USB thread. */
+void net_dfu_fpga_loaded(int running, uint32_t hash, uint32_t bytes)
+{
+    char a[64]; int n, cap = sizeof a;
+    n = put_str(a, 0, cap, "FPGA bitstream");
+    if (running) {
+        n = put_str(a, n, cap, " running hash=");
+        n = put_hex(a, n, cap, hash, 8);
+        n = put_str(a, n, cap, " bytes=");
+        n = put_dec(a, n, cap, bytes);
+    }
+    utf16_desc(dfu_fpga_str, a, n);
+}
+
 static void dfu_strings(void)
 {
     static const char *const parts[] = { "CYUSB3014", "CYUSB3012", "CYUSB3013", "CYUSB3011" };
     char a[126]; int n = 0, cap = sizeof a;
     uint32_t sysclk = 0, part = (uint32_t)CyU3PDeviceGetPartNumber();
     CyU3PDeviceGetSysClkFreq(&sysclk);
-    n = put_str(a, 0, cap, "FPGA bitstream");
-    utf16_desc(dfu_fpga_str, a, n);
-    /* "FX3 firmware <tag> rel=3.0 id=xxxxxxxx date=YYYYMMDD part=CYUSB3014 sdk=1.3.5 sysclk=403200000 feat=0x2f" */
+    net_dfu_fpga_loaded(0, 0, 0);
+    /* "FX3 firmware <tag> rel=3.0 id=xxxxxxxx date=YYYYMMDD part=CYUSB3014 sdk=1.3.5 sysclk=403200000 feat=0x6f" */
     n = put_str(a, 0, cap, "FX3 firmware " NET_IMAGE_TAG " rel=" NET_FW_RELEASE_STR " id=" NET_BUILD_ID_HEX " date=");
     n = put_dec(a, n, cap, NET_BUILD_DATE);
     if (NET_BUILD_DIRTY) n = put_str(a, n, cap, " dirty");

@@ -156,6 +156,7 @@
 #define NET_FEATURE_NET2            (1u << 2)                   /* net2: NCM-first DMA heap, bytes 48..63 present */
 #define NET_FEATURE_BUILD_INFO      (1u << 3)                   /* bytes 64..79: build id, release, flags */
 #define NET_FEATURE_NO_DATA_PAIR    (1u << 5)                   /* net3: no vendor data pair (bit 4: OUT NTB bundling) */
+#define NET_FEATURE_DFU_FPGA_NAME   (1u << 6)                   /* net3: DFU alternate 0 names the running bitstream */
 #define NET_GENERATION              (B200_NET2 ? 2 : 1)         /* NET_INFO [48] on net2 (the DMA heap generation) */
 
 /* Build identity (NET_INFO [64..79], version 3). The build passes NET_BUILD_ID (the firmware tree's git commit, first
@@ -206,6 +207,7 @@ CyBool_t net_class_request(uint8_t bRequestType, uint8_t bRequest, uint16_t wVal
                            uint16_t wLength);   /* CyTrue if handled (answered or stalled) */
 #if B200_NET3
 void net_fpga_state(int running);              /* net3: the carrier follows the FPGA (on once it runs, off at a load) */
+void net_dfu_fpga_loaded(int running, uint32_t hash, uint32_t bytes);   /* net3: DFU alternate 0's name (dfu_hook_fpga_loaded) */
 #else
 CyBool_t net_vreq(uint8_t bRequest, uint16_t wValue, uint16_t wIndex, uint16_t wLength, uint8_t fx3_state);
 #endif

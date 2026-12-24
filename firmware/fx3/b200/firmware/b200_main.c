@@ -2552,6 +2552,8 @@ int dfu_hook_fpga_poll(void)
 
 uint8_t dfu_hook_fpga_fail(void) { return g_fpga_fail_why; }
 
+void dfu_hook_fpga_loaded(int running, uint32_t hash, uint32_t bytes) { net_dfu_fpga_loaded(running, hash, bytes); }
+
 int dfu_hook_fpga_write(const uint8_t *buf, uint16_t len)
 {
     CyU3PReturnStatus_t r;

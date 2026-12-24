@@ -8,7 +8,8 @@
 // the SPI port while the host's DFU_GETSTATUS is answered (dfuDNBUSY with a short bwPollTimeout until then, then
 // dfuDNLOAD-IDLE). Blocks that arrive after DONE went high are discarded, as the vendor request path did. The
 // zero-length DNLOAD ends the download: DFU_GETSTATUS answers dfuMANIFEST until the configuration thread has seen
-// DONE and started GPIF, then dfuIDLE (manifestation tolerant). A session that ends without DONE, or an INIT_B that
+// DONE and started GPIF, then dfuIDLE (manifestation tolerant), and alternate 0's name gains the image's hash
+// (dfu_hook_fpga_loaded; cleared when the next download begins). A session that ends without DONE, or an INIT_B that
 // never rises, becomes dfuERROR with the reason in bStatus (errNOTDONE / errERASE); DFU_CLRSTATUS returns to dfuIDLE.
 //
 // Alternate setting 1, FX3 firmware. The image (b200_dfu.h) is parsed as it arrives; each record's words are copied
@@ -42,6 +43,7 @@ static uint8_t session;                     /* an FPGA session was begun by this
 static uint16_t pend_len;                   /* a DNLOAD block waits for the next DFU_GETSTATUS */
 static uint16_t next_block;
 static uint32_t n_blocks, n_bytes, n_discarded;
+static uint32_t fpga_hash;                  /* alternate 0: UHD's image hash over every byte downloaded so far */
 static uint8_t buf[DFU_XFER_SIZE] __attribute__ ((aligned (32)));
 
 /* alternate 1: image parser state */
@@ -81,7 +83,7 @@ static void img_reset(void)
 
 static void reset_download(void)
 {
-    pend_len = 0; session = 0; next_block = 0; n_blocks = n_bytes = n_discarded = 0;
+    pend_len = 0; session = 0; next_block = 0; n_blocks = n_bytes = n_discarded = 0; fpga_hash = 0;
     img_reset();
 }
 
@@ -190,6 +192,15 @@ uint8_t dfu_status(void) { return status; }
 
 /* ---- alternate 0: FPGA bitstream ------------------------------------------------------------------------------ */
 
+/* The B200 host's FPGA image hash (UHD b200_iface.cpp generate_hash: boost hash_combine over the file's bytes as signed
+ * chars), which the vendor builds kept for the host (SET_FPGA_HASH / GET_FPGA_HASH). net3 computes it itself over the
+ * download, padding included, so it equals the hash of the file the host sent. */
+static uint32_t hash_bytes(uint32_t h, const uint8_t *p, uint32_t n)
+{
+    while (n--) h ^= (uint32_t)(int32_t)(int8_t)*p++ + 0x9e3779b9u + (h << 6) + (h >> 2);
+    return h;
+}
+
 /* Called from DFU_GETSTATUS in dfuDNLOAD-SYNC: write the held block if the session accepts data. Returns the state
  * to report and sets *poll. */
 static uint8_t fpga_sync(uint32_t *poll)
@@ -221,7 +232,8 @@ static uint8_t fpga_manifest(uint32_t *poll)
     int p = dfu_hook_fpga_poll();
     *poll = 0;
     if (p == DFU_FPGA_RUNNING) {
-        msg("dfu: FPGA running (%d blocks, %d bytes, %d after DONE)", n_blocks, n_bytes, n_discarded);
+        msg("dfu: FPGA running (%d blocks, %d bytes, %d after DONE, hash %x)", n_blocks, n_bytes, n_discarded, fpga_hash);
+        dfu_hook_fpga_loaded(1, fpga_hash, n_bytes);    /* alternate 0's name says which image runs */
         st = DFU_ST_IDLE; status = DFU_OK; reset_download();
         return st;
     }
@@ -260,10 +272,11 @@ static CyBool_t dnload(uint16_t wValue, uint16_t wLength)
     if (st == DFU_ST_IDLE) {
         reset_download();
         if (wValue != 0) msg("! dfu: download starts at block %d", wValue);
-        if (alt == DFU_ALT_FPGA) { dfu_hook_fpga_begin(); session = 1; }
+        if (alt == DFU_ALT_FPGA) { dfu_hook_fpga_loaded(0, 0, 0); dfu_hook_fpga_begin(); session = 1; }
     } else if (wValue != next_block) {
         msg("! dfu: block %d, expected %d", wValue, next_block);
     }
+    if (alt == DFU_ALT_FPGA) fpga_hash = hash_bytes(fpga_hash, buf, rd);
     next_block = wValue + 1;
     n_blocks++;
     pend_len = rd;
