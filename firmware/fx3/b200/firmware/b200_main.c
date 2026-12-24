@@ -1741,10 +1741,13 @@ CyBool_t usb_setup_callback(uint32_t data0, uint32_t data1) {
 
         switch(bRequest) {
             case B200_VREQ_BITSTREAM_START: {
-                CyU3PUsbGetEP0Data(1, g_vendor_req_buffer, &read_count);
 #if B200_NET
+                /* Before the data stage: reading it completes the status stage, after which the host may send its
+                 * next request (a GET_STATUS poll) while this callback would still be resetting NCM channels and
+                 * the handler below flushes EP0. NET_NOTES.md "EP0 order". */
                 net_carrier_drop(NET_DROP_FPGA_LOAD);
 #endif
+                CyU3PUsbGetEP0Data(1, g_vendor_req_buffer, &read_count);
 
                 g_fpga_programming_write_count = 0;
 
@@ -1782,10 +1785,11 @@ CyBool_t usb_setup_callback(uint32_t data0, uint32_t data1) {
             }
 
             case B200_VREQ_FPGA_CONFIG: {
-                CyU3PUsbGetEP0Data(1, g_vendor_req_buffer, &read_count);
 #if B200_NET
-                net_carrier_drop(NET_DROP_FPGA_LOAD);   // before the FPGA thread tears GPIF down
+                /* before the FPGA thread tears GPIF down, and before the data stage (see BITSTREAM_START) */
+                net_carrier_drop(NET_DROP_FPGA_LOAD);
 #endif
+                CyU3PUsbGetEP0Data(1, g_vendor_req_buffer, &read_count);
 
                 CyU3PEventSet(&g_event_usb_config, EVENT_FPGA_CONFIG, CYU3P_EVENT_OR);
                 break;

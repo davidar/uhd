@@ -187,6 +187,14 @@ but given a transfer only while the carrier is on (EP 0x04 NAKs until then), and
 what it holds, and resets and restarts the IN channel, discarding NTBs from the previous FPGA image.
 SET_NET_CARRIER(1) empties both before arming.
 
+EP0 order: both FPGA load requests drop the carrier before they read their one-byte data stage. Reading it
+(`CyU3PUsbGetEP0Data`) completes the status stage, and a host polling GET_STATUS sends its next SETUP well within a
+millisecond, while the drop (three channel resets, endpoint flushes, a notification) and the handler's closing EP0
+flushes would still be running. The vendor firmware does no such work after its status stage. A host saw
+LIBUSB_ERROR_OVERFLOW (more data than the 1 byte asked) on the first GET_STATUS after FPGA_CONFIG in two of eleven
+loads on builds that dropped the carrier after the data stage; that this ordering caused it is a hypothesis, which
+the reordered build has to confirm on hardware.
+
 Notifications: CONNECTION_SPEED_CHANGE (16 bytes) then NETWORK_CONNECTION (8 bytes), speed first as CDC-NCM 7.1 asks.
 On every carrier change the notification channel is reset first, so a queued "connected" can never be read after a
 drop. `net_tick` (main thread, every second) re-queues the pair into free buffers only.
