@@ -36,6 +36,9 @@
 #if B200_NET
 #include "b200_net.h"
 #endif
+#if B200_NET && B200_NET3
+#include "b200_dfu.h"
+#endif
 
 /* The vendor data pair (EP 0x02 / 0x86, PIB sockets 0 / 1): every build has it except net3 (B200_NET3), whose FPGA
  * images carry everything on the CDC-NCM function. */
@@ -44,6 +47,9 @@
 #else
 #define HAVE_DATA_PAIR 1
 #endif
+/* net3 also has no vendor requests at all: FPGA loading is the DFU interface (b200_dfu.c), the carrier follows the
+ * FPGA, and every vendor request is stalled. */
+#define HAVE_VENDOR_REQUESTS HAVE_DATA_PAIR
 
 #define STATIC_SAVER static // Save stack space for variables in a non-re-entrant function (e.g. USB setup callback)
 
@@ -183,18 +189,22 @@ static uint8_t g_fx3_state = STATE_UNDEFINED;
 #define MAX_VREQ_BUF_SIZE           USB3_VREQ_BUF_SIZE
 
 static uint16_t g_vendor_req_buff_size = MIN_VREQ_BUF_SIZE;
+#if HAVE_VENDOR_REQUESTS
 static uint8_t g_vendor_req_buffer[MAX_VREQ_BUF_SIZE] __attribute__ ((aligned (32)));
 static uint16_t g_vendor_req_read_count = 0;
 
 static uint8_t fpga_hash[4] __attribute__ ((aligned (32)));
 static uint8_t fw_hash[4] __attribute__ ((aligned (32)));
+#endif
 static uint8_t compat_num[2];
 static uint32_t g_fpga_programming_write_count = 0;
 
 #define COUNTER_MAGIC       0x10024001
 #define LOG_BUFFER_SIZE     /*MAX_VREQ_BUF_SIZE*/1024	// [Max vreq @ USB3 (64 @ USB2)] Can be larger
 static char log_buffer[LOG_BUFFER_SIZE];
+#if HAVE_VENDOR_REQUESTS
 static char log_contiguous_buffer[LOG_BUFFER_SIZE];
+#endif
 static int log_buffer_idx = 0, log_buffer_len = 0;
 #ifdef ENABLE_MSG
 static int log_count = 0;
@@ -202,8 +212,10 @@ static int log_count = 0;
 
 #define USB_EVENT_LOG_SIZE  64
 static uint8_t g_usb_event_log[USB_EVENT_LOG_SIZE];
+#if HAVE_VENDOR_REQUESTS
 static uint16_t g_last_usb_event_log_index = 0;
 static uint8_t g_usb_event_log_contiguous_buf[USB_EVENT_LOG_SIZE];
+#endif
 
 #ifdef ENABLE_FPGA_SB
 static CyBool_t g_fpga_sb_enabled = CyFalse;
@@ -1502,6 +1514,9 @@ void event_usb_callback (CyU3PUsbEventType_t event_type, uint16_t event_data) {
 #if B200_NET
             net_usb_reset();
 #endif
+#if B200_NET && B200_NET3
+            dfu_usb_reset();
+#endif
             if(g_app_running) {
                 b200_fw_stop();
             }
@@ -1517,6 +1532,9 @@ void event_usb_callback (CyU3PUsbEventType_t event_type, uint16_t event_data) {
                 msg("USB_EVENT_DISCONNECT");
 #if B200_NET
             net_usb_reset();
+#endif
+#if B200_NET && B200_NET3
+            dfu_usb_reset();
 #endif
             if(g_app_running) {
                 b200_fw_stop();
@@ -1544,6 +1562,9 @@ void event_usb_callback (CyU3PUsbEventType_t event_type, uint16_t event_data) {
             msg("USB_EVENT_SETINTF");
 #if B200_NET
             net_setintf((uint8_t)(event_data >> 8), (uint8_t)(event_data & 0xFF));   // wIndex LSB, wValue LSB
+#endif
+#if B200_NET && B200_NET3
+            dfu_setintf((uint8_t)(event_data >> 8), (uint8_t)(event_data & 0xFF));
 #endif
             break;
 
@@ -1630,7 +1651,10 @@ void event_usb_callback (CyU3PUsbEventType_t event_type, uint16_t event_data) {
  * the appropriate RTOS event to wake up the vendor request handler thread.
  */
 CyBool_t usb_setup_callback(uint32_t data0, uint32_t data1) {
-    STATIC_SAVER uint8_t bRequestType, bRequest, bType, bTarget, i2cAddr;
+    STATIC_SAVER uint8_t bRequestType, bRequest, bType, bTarget;
+#if HAVE_VENDOR_REQUESTS
+    STATIC_SAVER uint8_t i2cAddr;
+#endif
     STATIC_SAVER uint16_t wValue, wIndex, wLength;
 
     CyBool_t handled = CyFalse;
@@ -1761,10 +1785,16 @@ CyBool_t usb_setup_callback(uint32_t data0, uint32_t data1) {
     /* CDC-NCM class requests to the communication interface */
     else if (bType == CY_U3P_USB_CLASS_RQT) {
         handled = net_class_request(bRequestType, bRequest, wValue, wIndex, wLength);
+#if B200_NET3
+        /* DFU class requests to the DFU interface */
+        if (!handled)
+            handled = dfu_class_request(bRequestType, bRequest, wValue, wIndex, wLength);
+#endif
     }
 #endif
     /* This must be & and not == so that we catch VREQs that are both 'IN' and
      * 'OUT' in direction. */
+#if HAVE_VENDOR_REQUESTS
     else if(bRequestType & CY_U3P_USB_VENDOR_RQT) {
 
         handled = CyTrue;
@@ -2150,6 +2180,8 @@ CyBool_t usb_setup_callback(uint32_t data0, uint32_t data1) {
         CyU3PUsbFlushEp(VREQ_ENDPOINT_PRODUCER);
         CyU3PUsbFlushEp(VREQ_ENDPOINT_CONSUMER);
     }
+#endif // HAVE_VENDOR_REQUESTS
+    /* anything not handled (net3: every vendor request) is stalled by the USB driver */
 
     return handled;
 }
@@ -2490,6 +2522,49 @@ void b200_restore_gpio_for_fpga_config(void) {
     //CyU3PGpioDeInit();    // Moved to just before init
 }
 
+#if B200_NET && B200_NET3
+/* The DFU side's view of the configuration thread (dfu_hook_fpga_*): which session the thread works on, how far it
+ * got, and why it stopped. g_fpga_req is bumped by dfu_hook_fpga_begin (USB thread), g_fpga_cur copied from it by the
+ * thread when it takes the session, so a session still timing out from an abandoned download is never mistaken for
+ * the new one. */
+static volatile uint32_t g_fpga_req, g_fpga_cur;
+static volatile uint8_t g_fpga_phase = DFU_FPGA_WAIT, g_fpga_fail_why = DFU_ERR_UNKNOWN;
+#define FPGA_PHASE(p)       (g_fpga_phase = (p))
+#define FPGA_FAILED(why)    do { g_fpga_fail_why = (why); g_fpga_phase = DFU_FPGA_FAILED; } while (0)
+#define FPGA_RUNNING_NOTE() net_fpga_state(1)
+
+void dfu_hook_fpga_begin(void)
+{
+    net_fpga_state(0);                  /* carrier off before the thread tears GPIF down */
+    g_fpga_programming_write_count = 0;
+    g_fpga_phase = DFU_FPGA_WAIT;
+    g_fpga_req++;
+    CyU3PEventSet(&g_event_usb_config, EVENT_FPGA_CONFIG | EVENT_BITSTREAM_START, CYU3P_EVENT_OR);
+}
+
+int dfu_hook_fpga_poll(void)
+{
+    if (g_fpga_cur != g_fpga_req) return DFU_FPGA_WAIT;
+    return g_fpga_phase;
+}
+
+uint8_t dfu_hook_fpga_fail(void) { return g_fpga_fail_why; }
+
+int dfu_hook_fpga_write(const uint8_t *buf, uint16_t len)
+{
+    CyU3PReturnStatus_t r;
+    if (g_fx3_state != STATE_CONFIGURING_FPGA) return -1;
+    ++g_fpga_programming_write_count;
+    r = CyU3PSpiTransmitWords((uint8_t *)buf, len);
+    CyU3PThreadSleep(1);                /* as the vendor request path: the SPI FIFO drains before the next block */
+    return r == CY_U3P_SUCCESS ? 0 : -1;
+}
+#else
+#define FPGA_PHASE(p)       do { } while (0)
+#define FPGA_FAILED(why)    do { } while (0)
+#define FPGA_RUNNING_NOTE() do { } while (0)
+#endif
+
 void thread_fpga_config_entry(uint32_t input) {
     uint32_t event_flag;
 
@@ -2504,8 +2579,13 @@ void thread_fpga_config_entry(uint32_t input) {
 
             //uint8_t old_state = g_fx3_state;
             uint32_t old_fpga_programming_write_count = 0;
+#if B200_NET && B200_NET3
+            g_fpga_cur = g_fpga_req;
+            FPGA_PHASE(DFU_FPGA_WAIT);
+#endif
 
             if(g_fx3_state == STATE_ERROR) {
+                FPGA_FAILED(DFU_ERR_UNKNOWN);
                 CyU3PThreadRelinquish();
                 continue;
             }
@@ -2546,6 +2626,7 @@ void thread_fpga_config_entry(uint32_t input) {
 
                 if(wait_count >= FPGA_PROGRAMMING_BITSTREAM_START_POLL_COUNT) {
                     msg("! Bitstream didn't start");
+                    FPGA_FAILED(DFU_ERR_NOTDONE);
                     g_fx3_state = STATE_UNCONFIGURED;   // Since IO configuration has changed, leave it in the unconfigured state (rather than the previous one, which might have been running)
                     CyU3PThreadRelinquish();
                     break;
@@ -2575,6 +2656,7 @@ void thread_fpga_config_entry(uint32_t input) {
 
                 if(wait_count >= FPGA_PROGRAMMING_INITB_POLL_COUNT) {
                     msg("! INITB didn't rise");
+                    FPGA_FAILED(DFU_ERR_ERASE);     /* configuration memory clear (PROGRAM_B) did not finish */
                     g_fx3_state = STATE_UNCONFIGURED;   // Safer to call it unconfigured than the previous state
                     CyU3PThreadRelinquish();
                     break;
@@ -2605,6 +2687,7 @@ void thread_fpga_config_entry(uint32_t input) {
             /* We are ready to accept the FPGA bitstream! */
             wait_count = 0;
             g_fx3_state = STATE_CONFIGURING_FPGA;
+            FPGA_PHASE(DFU_FPGA_ACCEPT);
 
             msg("Configuring FPGA");
 
@@ -2620,6 +2703,7 @@ void thread_fpga_config_entry(uint32_t input) {
 
                 if(wait_count >= FPGA_PROGRAMMING_DONE_POLL_COUNT) {
                     msg("! DONE didn't go high");
+                    FPGA_FAILED(DFU_ERR_NOTDONE);
                     g_fx3_state = STATE_UNCONFIGURED;
                     CyU3PThreadRelinquish();
                     break;
@@ -2657,6 +2741,7 @@ void thread_fpga_config_entry(uint32_t input) {
 
             /* Tell the host that we are ignoring it for a while. */
             g_fx3_state = STATE_BUSY;
+            FPGA_PHASE(DFU_FPGA_DONE);
 
             CyU3PSysWatchDogClear();
 
@@ -2684,6 +2769,8 @@ void thread_fpga_config_entry(uint32_t input) {
 
             /* RUN, BABY, RUN! */
             g_fx3_state = STATE_RUNNING;
+            FPGA_PHASE(DFU_FPGA_RUNNING);
+            FPGA_RUNNING_NOTE();                /* net3: the carrier comes up with the FPGA */
 
             msg("Running");
         }
@@ -3152,6 +3239,9 @@ void CyFxApplicationDefine(void) {
 
 #if B200_NET
     net_init();
+#endif
+#if B200_NET && B200_NET3
+    dfu_init();
 #endif
 
     /* Initialize the USB system. */

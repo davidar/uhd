@@ -324,3 +324,29 @@ pair 0x04 / 0x88). An FPGA image that still writes or reads GPIF threads 0 / 1 g
 that use the data pair cannot run on this firmware. The 32 KiB the data pair held stay free (NET_IN_BUF_COUNT=6 would
 use them for NCM IN). GET_NET_INFO reports release 0x0300, feature bit 5 (no data pair), and 0 data-pair buffers in
 [49] / [60] / [74]. `B200_NET3=0` rebuilds net2.3.
+
+## DFU (net3): no vendor requests
+
+net3 builds answer no B200 vendor request at all (every one is stalled): no bitstream requests, FPGA status, hashes,
+GPIF or FX3 reset, EEPROM access, SET_CONFIG, log or counter reads, GET_NET_INFO, SET_NET_CARRIER, GET_PART_INFO. In
+their place is a USB DFU 1.1 interface, if2 after the NCM function: class FE / subclass 01 / protocol 02 (DFU mode;
+there is no run-time mode to detach from), no endpoints, functional descriptor bmAttributes 0x05 (download,
+manifestation tolerant; no upload), wTransferSize `DFU_XFER_SIZE` (default 4096, a make variable), bcdDFUVersion 1.10.
+Linux binds no driver to it; `dfu-util` (or any DFU 1.1 host) talks to it through usbfs.
+
+**Alternate setting 0: FPGA bitstream.** The first DFU_DNLOAD block starts a configuration session in the FPGA thread
+(the same PROGRAM_B / INIT_B / slave serial / DONE sequence as the vendor path, carrier dropped first). DFU_GETSTATUS
+answers dfuDNBUSY (bwPollTimeout 20 ms) until INIT_B is high, then writes the held block to the SPI port and answers
+dfuDNLOAD-IDLE. Blocks after DONE are discarded (bitstream padding). After the zero-length DNLOAD, DFU_GETSTATUS
+answers dfuMANIFEST (100 ms) until GPIF runs, then dfuIDLE. Failures: INIT_B never high -> errERASE, DONE never high ->
+errNOTDONE, SPI write -> errWRITE; dfuERROR until DFU_CLRSTATUS. DFU_ABORT or a bus reset leaves a begun session to
+time out in the FPGA thread (the FPGA stays unconfigured). Load: `dfu-util -d 2500:0020 -a 0 -D image.bin` (the raw
+bitstream, as the vendor path took it; a DFU suffix, if present, is stripped by dfu-util).
+
+**Carrier.** The NCM carrier follows the FPGA: on when the FPGA thread has started GPIF after DONE (and the host's NTB
+input size is 16384), off when a load begins; a SET_CONFIGURATION brings it back by itself if the FPGA still runs. The
+firmware cannot tell an image that serves the NCM pair from one that does not: loading a non-NCM image gives a carrier
+over a function nothing answers.
+
+The DFU state machine is b200_dfu.c; it reaches the hardware only through `dfu_hook_*` (b200_main.c), so
+net-test/test_dfu_logic.c runs it against a model.

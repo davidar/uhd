@@ -26,6 +26,9 @@
 
 #include "b200_const.h"
 #include "b200_net.h"
+#if B200_NET3
+#include "b200_dfu.h"
+#endif
 
 extern void msg(const char* str, ...);
 
@@ -74,11 +77,11 @@ const uint8_t net_dev_qual_desc_[] __attribute__ ((aligned (32))) =
 #define VENDOR_IF(num, neps)  0x09, CY_U3P_USB_INTRFC_DESCR, (num), 0x00, (neps), 0xFF, 0x00, 0x00, 0x02
 
 #if B200_NET3
-/* no vendor interfaces: the NCM function is if0 + if1 */
+/* no vendor interfaces: the NCM function is if0 + if1, then the DFU interface (b200_dfu.h) */
 #define VENDOR_PART(EP)
 #define VENDOR_LEN_SS    0
 #define VENDOR_LEN_HS    0
-#define NUM_IFS          2
+#define NUM_IFS          3
 #elif NET_LAYOUT_B
 /* if0 (no endpoints), if1 (0x02), if2 (0x86): dma4's first three interfaces byte for byte */
 #define VENDOR_PART(EP)  VENDOR_IF(0, 0), VENDOR_IF(1, 1), EP(DATA_ENDPOINT_PRODUCER), \
@@ -115,8 +118,21 @@ const uint8_t net_dev_qual_desc_[] __attribute__ ((aligned (32))) =
     0x09, CY_U3P_USB_INTRFC_DESCR, NET_DATA_IF, 0x00, 0x00, 0x0A, 0x00, 0x01, 0x00,   /* alt 0: none */  \
     0x09, CY_U3P_USB_INTRFC_DESCR, NET_DATA_IF, 0x01, 0x02, 0x0A, 0x00, 0x01, 0x00    /* alt 1: bulk */
 
-#define CFG_LEN_SS  (9 + VENDOR_LEN_SS + 8 + 9 + NCM_FUNCTIONAL_LEN + 7 + 6 + 9 + 9 + 13 + 13)
-#define CFG_LEN_HS  (9 + VENDOR_LEN_HS + 8 + 9 + NCM_FUNCTIONAL_LEN + 7 + 9 + 9 + 7 + 7)
+#if B200_NET3
+/* DFU 1.1 (section 4.2.3 DFU-mode descriptor set): one interface descriptor per alternate setting (class FE, subclass
+ * 01, protocol 02 = DFU mode, no endpoints), then the DFU functional descriptor. Same at every speed. */
+#define DFU_IFD(a)       0x09, CY_U3P_USB_INTRFC_DESCR, DFU_IF, (a), 0x00, 0xFE, 0x01, 0x02, 0x00
+#define DFU_FUNCTIONAL   0x09, 0x21, DFU_ATTRIBUTES, LO(DFU_DETACH_TIMEOUT), HI(DFU_DETACH_TIMEOUT), \
+                         LO(DFU_XFER_SIZE), HI(DFU_XFER_SIZE), 0x10, 0x01      /* bcdDFUVersion 1.10 */
+#define DFU_PART         , DFU_IFD(DFU_ALT_FPGA), DFU_FUNCTIONAL
+#define DFU_LEN          (9 * DFU_NUM_ALTS + 9)
+#else
+#define DFU_PART
+#define DFU_LEN          0
+#endif
+
+#define CFG_LEN_SS  (9 + VENDOR_LEN_SS + 8 + 9 + NCM_FUNCTIONAL_LEN + 7 + 6 + 9 + 9 + 13 + 13 + DFU_LEN)
+#define CFG_LEN_HS  (9 + VENDOR_LEN_HS + 8 + 9 + NCM_FUNCTIONAL_LEN + 7 + 9 + 9 + 7 + 7 + DFU_LEN)
 /* dma4's configuration header: 0x80 (bus powered), bMaxPower 1 */
 #define CFG_HDR(len)  0x09, CY_U3P_USB_CONFIG_DESCR, LO(len), HI(len), NUM_IFS, 0x01, 0x00, 0x80, 0x01
 
@@ -129,6 +145,7 @@ const uint8_t net_usb_ss_config_desc[] __attribute__ ((aligned (32))) =
     NCM_DATA_IFDS,
     EP_SS(CTRL_ENDPOINT_PRODUCER),                      /* 0x04 OUT: burst as dma4's ctrl pair */
     EP_SS(CTRL_ENDPOINT_CONSUMER)                       /* 0x88 IN */
+    DFU_PART
 };
 
 const uint8_t net_usb_hs_config_desc[] __attribute__ ((aligned (32))) =
@@ -140,6 +157,7 @@ const uint8_t net_usb_hs_config_desc[] __attribute__ ((aligned (32))) =
     NCM_DATA_IFDS,
     EP_HS(CTRL_ENDPOINT_PRODUCER),
     EP_HS(CTRL_ENDPOINT_CONSUMER)
+    DFU_PART
 };
 
 const uint8_t net_usb_fs_config_desc[] __attribute__ ((aligned (32))) =
@@ -151,6 +169,7 @@ const uint8_t net_usb_fs_config_desc[] __attribute__ ((aligned (32))) =
     NCM_DATA_IFDS,
     EP_FS(CTRL_ENDPOINT_PRODUCER),
     EP_FS(CTRL_ENDPOINT_CONSUMER)
+    DFU_PART
 };
 
 /* iMACAddress: the MAC Linux gives the host's network interface (usbnet_get_ethernet_addr), NET_MAC_CHARS in UTF-16LE */
@@ -178,7 +197,10 @@ static uint8_t notif_up;            /* notification endpoint + channel exist (co
 static uint8_t data_up;             /* 0x04 / 0x88 enabled, channels created (alt 1) */
 static uint8_t out_armed;           /* OUT channel running (carrier on) */
 static uint8_t ncm_alt;             /* data interface alternate setting as the host last set it */
-static uint8_t carrier_en;          /* host enabled the carrier and nothing dropped it since */
+static uint8_t carrier_en;          /* carrier on: the host enabled it (net2) / the FPGA runs (net3), nothing dropped it */
+#if B200_NET3
+static uint8_t fpga_up;             /* net3: an FPGA image runs (the configuration thread saw DONE and started GPIF) */
+#endif
 static uint8_t last_drop;
 static uint8_t insize_bad;          /* host set an NTB input size other than NET_NTB_IN_MAX: carrier refused */
 static uint8_t in_bufs, out_bufs;
@@ -209,7 +231,11 @@ static void chk(CyU3PReturnStatus_t s) { if (s != CY_U3P_SUCCESS) n_dma_err++; }
 #endif
 const char net_build_id[] __attribute__ ((used, aligned (4))) =
     NET_IMAGE_TAG " seg=" NET_STR(NET_MAX_SEGMENT) " ntbout=" NET_STR(NET_NTB_OUT_MAX) " ncmin=" NET_STR(NET_IN_BUF_COUNT)
-    " ncmout=" NET_STR(NET_OUT_BUF_COUNT) " data=" NET_STR(NET_DATA_BUFS) " sb=0 wdt=timer rel=" NET_FW_RELEASE_STR " id=" NET_BUILD_ID_HEX;
+    " ncmout=" NET_STR(NET_OUT_BUF_COUNT) " data=" NET_STR(NET_DATA_BUFS) " sb=0 wdt=timer"
+#if B200_NET3
+    " dfu=" NET_STR(DFU_XFER_SIZE)
+#endif
+    " rel=" NET_FW_RELEASE_STR " id=" NET_BUILD_ID_HEX;
 static uint16_t data_pair_count, data_pair_size;
 
 void net_note_data_pair(uint16_t count, uint16_t size)
@@ -406,6 +432,25 @@ static void drop_locked(uint8_t reason)
     notif_restate();
 }
 
+/* Carrier on (lock held): refused unless the NTB input size is 16384 and the notification endpoint exists. Nothing
+ * stale either way: the OUT channel is emptied and re-armed, the IN channel restarted. */
+static int carrier_on_locked(void)
+{
+    if (insize_bad || !notif_up) return 0;
+    if (!carrier_en) {
+        carrier_en = 1; n_enables++;
+        if (data_up) {
+            chk(CyU3PDmaChannelReset(&ncm_out_ch));
+            CyU3PUsbFlushEp(CTRL_ENDPOINT_PRODUCER);
+            out_armed = 0;
+            in_restart();
+            out_arm();
+        }
+        notif_restate();
+    }
+    return 1;
+}
+
 /* ---- entry points --------------------------------------------------------------------------------------------- */
 
 void net_usb_reset(void)
@@ -429,6 +474,9 @@ void net_fw_start(CyU3PUSBSpeed_t speed)
     notif_start();
     if (ncm_alt == 1) data_start();     /* a DMA re-init (B200_VREQ_SET_CONFIG) while cdc_ncm is bound */
     notif_restate();                    /* "disconnected" queued for the host's first poll */
+#if B200_NET3
+    if (fpga_up) carrier_on_locked();   /* the carrier follows the FPGA, not a request */
+#endif
     UNLOCK_NET();
 }
 
@@ -455,6 +503,17 @@ void net_carrier_drop(uint8_t reason)
     drop_locked(reason);
     UNLOCK_NET();
 }
+
+#if B200_NET3
+void net_fpga_state(int running)
+{
+    LOCK_NET();
+    fpga_up = running ? 1 : 0;
+    if (fpga_up) carrier_on_locked();
+    else drop_locked(NET_DROP_FPGA_LOAD);
+    UNLOCK_NET();
+}
+#endif
 
 void net_setintf(uint8_t intf, uint8_t alt)
 {
@@ -557,6 +616,9 @@ CyBool_t net_class_request(uint8_t bRequestType, uint8_t bRequest, uint16_t wVal
             host_in_size = v;
             insize_bad = (v != NET_NTB_IN_MAX || maxd != 0);
             if (insize_bad) drop_locked(NET_DROP_HOST);
+#if B200_NET3
+            else if (fpga_up) carrier_on_locked();
+#endif
             UNLOCK_NET();
         }
         return CyTrue;
@@ -581,6 +643,7 @@ CyBool_t net_class_request(uint8_t bRequestType, uint8_t bRequest, uint16_t wVal
     }
 }
 
+#if !B200_NET3
 CyBool_t net_vreq(uint8_t bRequest, uint16_t wValue, uint16_t wIndex, uint16_t wLength, uint8_t fx3_state)
 {
     (void)wIndex;
@@ -630,23 +693,14 @@ CyBool_t net_vreq(uint8_t bRequest, uint16_t wValue, uint16_t wIndex, uint16_t w
             CyU3PUsbStall(0, CyTrue, CyFalse);
             return CyTrue;
         }
-        if (!carrier_en) {
-            carrier_en = 1; n_enables++;
-            if (data_up) {                      /* nothing stale either way */
-                chk(CyU3PDmaChannelReset(&ncm_out_ch));
-                CyU3PUsbFlushEp(CTRL_ENDPOINT_PRODUCER);
-                out_armed = 0;
-                in_restart();
-                out_arm();
-            }
-            notif_restate();
-        }
+        carrier_on_locked();
         UNLOCK_NET();
         CyU3PUsbAckSetup();
         return CyTrue;
     }
     return CyFalse;
 }
+#endif /* !B200_NET3 */
 
 void net_tick(void)
 {

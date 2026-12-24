@@ -152,11 +152,13 @@ static int classreq(uint8_t type, uint8_t req, uint16_t val, uint16_t idx, uint1
     ep0_clear();
     return net_class_request(type, req, val, idx, len);
 }
+#if !B200_NET3
 static int vreq(uint8_t req, uint16_t val, uint16_t len, uint8_t state)
 {
     ep0_clear();
     return net_vreq(req, val, 0, len, state);
 }
+#endif
 /* notifications queued on the interrupt endpoint: returns the NETWORK_CONNECTION value of the last pair (-1 none) */
 static int notif_state(int *pairs_ok)
 {
@@ -175,7 +177,37 @@ static int notif_state(int *pairs_ok)
     return last;
 }
 static void host_polls(void) { chan_t *n = NOTIF(); if (n) n->nq = 0; }
+#if !B200_NET3
 static void info(uint8_t *out) { vreq(B200_VREQ_GET_NET_INFO, 0, 80, STATE_RUNNING); memcpy(out, ep0_in, NET_INFO_LEN); }
+#else
+/* net3: no vendor requests; the carrier follows the FPGA state the configuration thread reports (net_fpga_state). */
+static void net3_carrier_checks(void)
+{
+    int ok;
+    host_polls();
+    CHECK(!out_running() && notif_state(NULL) == -1, "net3: no carrier before an FPGA runs");
+    net_fpga_state(1);
+    CHECK(out_running() && notif_state(&ok) == 1 && ok, "net3: FPGA running -> carrier on, OUT armed, connected queued");
+    net_fpga_state(0);
+    CHECK(!out_running() && NCM_IN()->running && notif_state(NULL) == 0, "net3: FPGA load -> carrier off, OUT held");
+    net_fpga_state(1);
+    memcpy(ep0_out, "\x00\x20\x00\x00", 4); ep0_out_len = 4;
+    CHECK(classreq(0x21, 0x86, 0, NET_COMM_IF, 4) && !out_running() && notif_state(NULL) == 0,
+          "net3: NTB input size 8192 drops the carrier");
+    net_fpga_state(1);
+    CHECK(!out_running(), "net3: and an FPGA start cannot bring it back at 8192");
+    memcpy(ep0_out, "\x00\x40\x00\x00", 4); ep0_out_len = 4;
+    CHECK(classreq(0x21, 0x86, 0, NET_COMM_IF, 4) && out_running(), "net3: back at 16384 with the FPGA running");
+    /* USB reset / SET_CONFIGURATION: carrier off, and on again at net_fw_start because the FPGA still runs */
+    net_usb_reset(); net_fw_stop();
+    CHECK(!out_running() && !NOTIF(), "net3: SET_CONFIGURATION tears everything down");
+    net_fw_start(CY_U3P_SUPER_SPEED);
+    net_setintf(NET_DATA_IF, 1);
+    CHECK(out_running() && notif_state(&ok) == 1 && ok, "net3: after re-configuration the carrier follows the FPGA again");
+    CHECK(!net_clear_halt(0x02) && !net_clear_halt(0x86), "net3: 0x02 / 0x86 not NCM's");
+    CHECK(bad_ops == 0, "net3: no DMA call on a missing channel");
+}
+#endif
 
 int main(void)
 {
@@ -240,6 +272,12 @@ int main(void)
     CHECK(heap_free == NET_HEAP_USABLE + 32 - NET_HEAP_TOTAL, "heap left == the header's budget (%ld)", heap_free);
     printf("  DMA heap left with NCM up: %ld bytes\n", heap_free);
 
+#if B200_NET3
+    net3_carrier_checks();
+    (void)b; (void)short_out;
+    printf("%d checks, %d failed\n", checks, fails);
+    return fails ? 1 : 0;
+#else
     /* --- carrier --- */
     CHECK(vreq(B200_VREQ_SET_NET_CARRIER, 1, 0, STATE_FPGA_READY) && ep0_stall == 1 && !out_running(),
           "carrier refused while the FPGA is not running");
@@ -411,4 +449,5 @@ int main(void)
 
     printf("%d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
+#endif
 }

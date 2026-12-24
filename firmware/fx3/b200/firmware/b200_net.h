@@ -204,7 +204,11 @@ void net_setintf(uint8_t intf, uint8_t alt);
 CyBool_t net_clear_halt(uint16_t ep);           /* CyTrue if ep is an NCM endpoint (handled, setup acked) */
 CyBool_t net_class_request(uint8_t bRequestType, uint8_t bRequest, uint16_t wValue, uint16_t wIndex,
                            uint16_t wLength);   /* CyTrue if handled (answered or stalled) */
+#if B200_NET3
+void net_fpga_state(int running);              /* net3: the carrier follows the FPGA (on once it runs, off at a load) */
+#else
 CyBool_t net_vreq(uint8_t bRequest, uint16_t wValue, uint16_t wIndex, uint16_t wLength, uint8_t fx3_state);
+#endif
 void net_tick(void);                            /* thread_main_app, every CHECK_POWER_STATE_SLEEP_TIME */
 #if B200_NET2
 void net_note_data_pair(uint16_t count, uint16_t size);  /* b200_fw_start: what the data pair got (NET_INFO [49], [60]) */
