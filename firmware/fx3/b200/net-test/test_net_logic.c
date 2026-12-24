@@ -20,6 +20,7 @@
 #include "cyu3utils.h"
 #include "b200_const.h"
 #include "b200_net.h"
+#include "cyfxversion.h"
 
 static int fails, checks;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -126,7 +127,22 @@ CyU3PReturnStatus_t CyU3PUsbGetEP0Data(uint16_t n, uint8_t *b, uint16_t *rd)
     memcpy(b, ep0_out, k); if (rd) *rd = (uint16_t)k;
     return CY_U3P_SUCCESS;
 }
-CyU3PReturnStatus_t CyU3PUsbSetDesc(CyU3PUSBSetDescType_t t, uint8_t i, uint8_t *d) { (void)t; (void)i; (void)d; return CY_U3P_SUCCESS; }
+static uint8_t *str_desc[16];
+CyU3PReturnStatus_t CyU3PUsbSetDesc(CyU3PUSBSetDescType_t t, uint8_t i, uint8_t *d)
+{
+    if (t == CY_U3P_USB_SET_STRING_DESCR && i < 16) str_desc[i] = d;
+    return CY_U3P_SUCCESS;
+}
+#if B200_NET3
+CyU3PPartNumber_t CyU3PDeviceGetPartNumber(void) { return CYPART_USB3014; }
+CyU3PReturnStatus_t CyU3PDeviceGetSysClkFreq(uint32_t *f) { *f = 403200000u; return CY_U3P_SUCCESS; }
+static void ascii(const uint8_t *d, char *out, int cap)
+{
+    int i, n = d ? (d[0] - 2) / 2 : 0;
+    for (i = 0; i < n && i < cap - 1; i++) out[i] = (char)d[2 + 2 * i];
+    out[i] = 0;
+}
+#endif
 void CyU3PMemSet(uint8_t *p, uint8_t v, uint32_t n) { memset(p, v, n); }
 void CyU3PMemCopy(uint8_t *d, uint8_t *s, uint32_t n) { memmove(d, s, n); }
 static int lock_depth;
@@ -184,6 +200,16 @@ static void info(uint8_t *out) { vreq(B200_VREQ_GET_NET_INFO, 0, 80, STATE_RUNNI
 static void net3_carrier_checks(void)
 {
     int ok;
+    char a[130], want[130];
+    net_set_descriptors();
+    ascii(str_desc[5], a, sizeof a);
+    CHECK(strcmp(a, "FPGA bitstream") == 0, "net3: DFU alt 0 name \"%s\"", a);
+    ascii(str_desc[6], a, sizeof a);
+    snprintf(want, sizeof want, "FX3 firmware %s rel=3.0 id=%08x date=%u%s part=CYUSB3014 sdk=%d.%d.%d sysclk=403200000",
+             NET_IMAGE_TAG, (unsigned)NET_BUILD_ID, (unsigned)NET_BUILD_DATE, NET_BUILD_DIRTY ? " dirty" : "",
+             CYFX_VERSION_MAJOR, CYFX_VERSION_MINOR, CYFX_VERSION_PATCH);
+    CHECK(strcmp(a, want) == 0 && str_desc[6][0] == 2 + 2 * strlen(want) && strlen(want) <= 126,
+          "net3: DFU alt 1 name \"%s\"", a);
     host_polls();
     CHECK(!out_running() && notif_state(NULL) == -1, "net3: no carrier before an FPGA runs");
     net_fpga_state(1);

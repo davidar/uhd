@@ -21,6 +21,9 @@
 #define DFU_ALT_FPGA                0
 #define DFU_ALT_FW                  1
 #define DFU_NUM_ALTS                2
+/* iInterface of each alternate (string descriptors set up by b200_net.c): what `dfu-util -l` prints as name="..." */
+#define DFU_STR_FPGA                5
+#define DFU_STR_FW                  6
 
 /* wTransferSize: the largest DNLOAD data stage. One EP0 read of this size (CyU3PUsbGetEP0Data takes multi-packet
  * data stages); the bitstream goes to the SPI port in pieces of this size. */

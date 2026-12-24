@@ -375,3 +375,15 @@ that finds the device gone and still exits 0, so a host should check the re-enum
 
 What this rests on (read, not measured): the ROM's warm-boot path jumping to 0x40000000 for any image, not only the one
 that set it; nothing else in the ROM checking the image on a warm boot.
+
+### Identity in the DFU alternate names
+
+With the vendor requests gone, the firmware's identity is in the iInterface strings of the DFU alternates (string
+indexes 5 and 6), which any USB lister prints without opening the device (`dfu-util -l`, `lsusb -v`):
+
+    alt 0  "FPGA bitstream"
+    alt 1  "FX3 firmware <NET_IMAGE_TAG> rel=3.0 id=<build id> date=<YYYYMMDD>[ dirty] part=CYUSB3014 sdk=1.3.5 sysclk=403200000"
+
+The tag, release, build id and date are the image string's (GET_NET_INFO before); part, SDK and SYS_CLK are what
+GET_PART_INFO returned. The string is built at start-up (at most 126 characters). Hosts identify a running net3
+firmware by it: the build id equals the one in the image string of the .hex it was built with.

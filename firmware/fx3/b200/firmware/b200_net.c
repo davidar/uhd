@@ -121,10 +121,10 @@ const uint8_t net_dev_qual_desc_[] __attribute__ ((aligned (32))) =
 #if B200_NET3
 /* DFU 1.1 (section 4.2.3 DFU-mode descriptor set): one interface descriptor per alternate setting (class FE, subclass
  * 01, protocol 02 = DFU mode, no endpoints), then the DFU functional descriptor. Same at every speed. */
-#define DFU_IFD(a)       0x09, CY_U3P_USB_INTRFC_DESCR, DFU_IF, (a), 0x00, 0xFE, 0x01, 0x02, 0x00
+#define DFU_IFD(a, str)  0x09, CY_U3P_USB_INTRFC_DESCR, DFU_IF, (a), 0x00, 0xFE, 0x01, 0x02, (str)
 #define DFU_FUNCTIONAL   0x09, 0x21, DFU_ATTRIBUTES, LO(DFU_DETACH_TIMEOUT), HI(DFU_DETACH_TIMEOUT), \
                          LO(DFU_XFER_SIZE), HI(DFU_XFER_SIZE), 0x10, 0x01      /* bcdDFUVersion 1.10 */
-#define DFU_PART         , DFU_IFD(DFU_ALT_FPGA), DFU_IFD(DFU_ALT_FW), DFU_FUNCTIONAL
+#define DFU_PART         , DFU_IFD(DFU_ALT_FPGA, DFU_STR_FPGA), DFU_IFD(DFU_ALT_FW, DFU_STR_FW), DFU_FUNCTIONAL
 #define DFU_LEN          (9 * DFU_NUM_ALTS + 9)
 #else
 #define DFU_PART
@@ -254,8 +254,61 @@ void net_init(void)
 
 const uint8_t *net_dev_qual_desc(void) { return net_dev_qual_desc_; }
 
+#if B200_NET3
+/* The DFU alternates' names (iInterface), which `dfu-util -l` and any USB lister print without opening anything:
+ * alternate 0 "FPGA bitstream", alternate 1 the running firmware's identity: the image string's tag, release, build id
+ * and date, and the silicon (part, SDK, SYS_CLK) that GET_PART_INFO used to report. Built at start-up (the part number
+ * and SYS_CLK are read from the chip). At most 126 characters (a string descriptor is at most 255 bytes). */
+#include "cyfxversion.h"
+static uint8_t dfu_fpga_str[2 + 2 * 14] __attribute__ ((aligned (32)));
+static uint8_t dfu_fw_str[2 + 2 * 126] __attribute__ ((aligned (32)));
+
+static int put_str(char *o, int n, int cap, const char *t) { while (*t && n < cap) o[n++] = *t++; return n; }
+static int put_dec(char *o, int n, int cap, uint32_t v)
+{
+    char d[10]; int k = 0;
+    do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v && k < 10);
+    while (k && n < cap) o[n++] = d[--k];
+    return n;
+}
+static void utf16_desc(uint8_t *desc, const char *a, int n)
+{
+    int i;
+    desc[0] = (uint8_t)(2 + 2 * n); desc[1] = CY_U3P_USB_STRING_DESCR;
+    for (i = 0; i < n; i++) { desc[2 + 2 * i] = (uint8_t)a[i]; desc[3 + 2 * i] = 0; }
+}
+
+static void dfu_strings(void)
+{
+    static const char *const parts[] = { "CYUSB3014", "CYUSB3012", "CYUSB3013", "CYUSB3011" };
+    char a[126]; int n = 0, cap = sizeof a;
+    uint32_t sysclk = 0, part = (uint32_t)CyU3PDeviceGetPartNumber();
+    CyU3PDeviceGetSysClkFreq(&sysclk);
+    n = put_str(a, 0, cap, "FPGA bitstream");
+    utf16_desc(dfu_fpga_str, a, n);
+    /* "FX3 firmware <tag> rel=3.0 id=xxxxxxxx date=YYYYMMDD part=CYUSB3014 sdk=1.3.5 sysclk=403200000" */
+    n = put_str(a, 0, cap, "FX3 firmware " NET_IMAGE_TAG " rel=" NET_FW_RELEASE_STR " id=" NET_BUILD_ID_HEX " date=");
+    n = put_dec(a, n, cap, NET_BUILD_DATE);
+    if (NET_BUILD_DIRTY) n = put_str(a, n, cap, " dirty");
+    n = put_str(a, n, cap, " part=");
+    n = part < 4 ? put_str(a, n, cap, parts[part]) : put_dec(a, n, cap, part);
+    n = put_str(a, n, cap, " sdk=");
+    n = put_dec(a, n, cap, CYFX_VERSION_MAJOR); n = put_str(a, n, cap, ".");
+    n = put_dec(a, n, cap, CYFX_VERSION_MINOR); n = put_str(a, n, cap, ".");
+    n = put_dec(a, n, cap, CYFX_VERSION_PATCH);
+    n = put_str(a, n, cap, " sysclk=");
+    n = put_dec(a, n, cap, sysclk);
+    utf16_desc(dfu_fw_str, a, n);
+    CyU3PUsbSetDesc(CY_U3P_USB_SET_STRING_DESCR, DFU_STR_FPGA, dfu_fpga_str);
+    CyU3PUsbSetDesc(CY_U3P_USB_SET_STRING_DESCR, DFU_STR_FW, dfu_fw_str);
+}
+#endif
+
 void net_set_descriptors(void)
 {
+#if B200_NET3
+    dfu_strings();
+#endif
     CyU3PUsbSetDesc(CY_U3P_USB_SET_HS_CONFIG_DESCR, 0, (uint8_t *)net_usb_hs_config_desc);
     CyU3PUsbSetDesc(CY_U3P_USB_SET_FS_CONFIG_DESCR, 0, (uint8_t *)net_usb_fs_config_desc);
     CyU3PUsbSetDesc(CY_U3P_USB_SET_SS_CONFIG_DESCR, 0, (uint8_t *)net_usb_ss_config_desc);
