@@ -205,8 +205,8 @@ static void net3_carrier_checks(void)
     ascii(str_desc[5], a, sizeof a);
     CHECK(strcmp(a, "FPGA bitstream") == 0, "net3: DFU alt 0 name \"%s\"", a);
     ascii(str_desc[6], a, sizeof a);
-    snprintf(want, sizeof want, "FX3 firmware %s rel=3.0 id=%08x date=%u%s part=CYUSB3014 sdk=%d.%d.%d sysclk=403200000",
-             NET_IMAGE_TAG, (unsigned)NET_BUILD_ID, (unsigned)NET_BUILD_DATE, NET_BUILD_DIRTY ? " dirty" : "",
+    snprintf(want, sizeof want, "FX3 firmware %s rel=3.0 id=%08x date=%u%s part=CYUSB3014 sdk=%d.%d.%d sysclk=403200000"
+             " feat=0x2f", NET_IMAGE_TAG, (unsigned)NET_BUILD_ID, (unsigned)NET_BUILD_DATE, NET_BUILD_DIRTY ? " dirty" : "",
              CYFX_VERSION_MAJOR, CYFX_VERSION_MINOR, CYFX_VERSION_PATCH);
     CHECK(strcmp(a, want) == 0 && str_desc[6][0] == 2 + 2 * strlen(want) && strlen(want) <= 126,
           "net3: DFU alt 1 name \"%s\"", a);

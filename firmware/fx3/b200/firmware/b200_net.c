@@ -220,6 +220,10 @@ static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(
 static uint32_t get32(const uint8_t *p) { return p[0] | (p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 static void chk(CyU3PReturnStatus_t s) { if (s != CY_U3P_SUCCESS) n_dma_err++; }
 
+/* GET_NET_INFO [8] features (vendor builds); net3 names them in the DFU firmware alternate instead ("feat=0x..") */
+#define NET_FEATURES    (NET_FEATURE_NCM | (NET_LAYOUT_B ? NET_FEATURE_LAYOUT_B : 0) \
+                         | (B200_NET2 ? NET_FEATURE_NET2 | NET_FEATURE_BUILD_INFO : 0) | (B200_NET3 ? NET_FEATURE_NO_DATA_PAIR : 0))
+
 #if B200_NET2
 /* In the image's read-only data: host tools tell a net2 hex from a net hex without loading it (the running firmware
  * answers the same question with NET_INFO [8] bit 2 / [48]). */
@@ -257,8 +261,9 @@ const uint8_t *net_dev_qual_desc(void) { return net_dev_qual_desc_; }
 #if B200_NET3
 /* The DFU alternates' names (iInterface), which `dfu-util -l` and any USB lister print without opening anything:
  * alternate 0 "FPGA bitstream", alternate 1 the running firmware's identity: the image string's tag, release, build id
- * and date, and the silicon (part, SDK, SYS_CLK) that GET_PART_INFO used to report. Built at start-up (the part number
- * and SYS_CLK are read from the chip). At most 126 characters (a string descriptor is at most 255 bytes). */
+ * and date, the silicon (part, SDK, SYS_CLK) that GET_PART_INFO used to report, and the feature bits GET_NET_INFO
+ * reported. Built at start-up (the part number and SYS_CLK are read from the chip). At most 126 characters (a string
+ * descriptor is at most 255 bytes). */
 #include "cyfxversion.h"
 static uint8_t dfu_fpga_str[2 + 2 * 14] __attribute__ ((aligned (32)));
 static uint8_t dfu_fw_str[2 + 2 * 126] __attribute__ ((aligned (32)));
@@ -269,6 +274,11 @@ static int put_dec(char *o, int n, int cap, uint32_t v)
     char d[10]; int k = 0;
     do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v && k < 10);
     while (k && n < cap) o[n++] = d[--k];
+    return n;
+}
+static int put_hex(char *o, int n, int cap, uint32_t v, int digits)
+{
+    while (digits-- > 0 && n < cap) o[n++] = "0123456789abcdef"[(v >> (4 * digits)) & 0xF];
     return n;
 }
 static void utf16_desc(uint8_t *desc, const char *a, int n)
@@ -286,7 +296,7 @@ static void dfu_strings(void)
     CyU3PDeviceGetSysClkFreq(&sysclk);
     n = put_str(a, 0, cap, "FPGA bitstream");
     utf16_desc(dfu_fpga_str, a, n);
-    /* "FX3 firmware <tag> rel=3.0 id=xxxxxxxx date=YYYYMMDD part=CYUSB3014 sdk=1.3.5 sysclk=403200000" */
+    /* "FX3 firmware <tag> rel=3.0 id=xxxxxxxx date=YYYYMMDD part=CYUSB3014 sdk=1.3.5 sysclk=403200000 feat=0x2f" */
     n = put_str(a, 0, cap, "FX3 firmware " NET_IMAGE_TAG " rel=" NET_FW_RELEASE_STR " id=" NET_BUILD_ID_HEX " date=");
     n = put_dec(a, n, cap, NET_BUILD_DATE);
     if (NET_BUILD_DIRTY) n = put_str(a, n, cap, " dirty");
@@ -298,6 +308,8 @@ static void dfu_strings(void)
     n = put_dec(a, n, cap, CYFX_VERSION_PATCH);
     n = put_str(a, n, cap, " sysclk=");
     n = put_dec(a, n, cap, sysclk);
+    n = put_str(a, n, cap, " feat=0x");               /* GET_NET_INFO's feature bits (bit 5: no vendor data pair) */
+    n = put_hex(a, n, cap, NET_FEATURES, 2);
     utf16_desc(dfu_fw_str, a, n);
     CyU3PUsbSetDesc(CY_U3P_USB_SET_STRING_DESCR, DFU_STR_FPGA, dfu_fpga_str);
     CyU3PUsbSetDesc(CY_U3P_USB_SET_STRING_DESCR, DFU_STR_FW, dfu_fw_str);
@@ -708,8 +720,7 @@ CyBool_t net_vreq(uint8_t bRequest, uint16_t wValue, uint16_t wIndex, uint16_t w
         put32(info + 0, NET_INFO_MAGIC);
         put16(info + 4, NET_INFO_VERSION);
         put16(info + 6, NET_INFO_LEN);
-        put32(info + 8, NET_FEATURE_NCM | (NET_LAYOUT_B ? NET_FEATURE_LAYOUT_B : 0) | (B200_NET2 ? NET_FEATURE_NET2 | NET_FEATURE_BUILD_INFO : 0)
-                           | (B200_NET3 ? NET_FEATURE_NO_DATA_PAIR : 0));
+        put32(info + 8, NET_FEATURES);
         info[12] = carrier_en; info[13] = ncm_alt; info[14] = data_up; info[15] = out_armed;
         info[16] = in_bufs; info[17] = out_bufs; info[18] = last_drop; info[19] = insize_bad;
         put32(info + 20, n_enables); put32(info + 24, n_drops); put32(info + 28, n_setintf);

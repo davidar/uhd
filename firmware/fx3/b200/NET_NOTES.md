@@ -382,10 +382,11 @@ With the vendor requests gone, the firmware's identity is in the iInterface stri
 indexes 5 and 6), which any USB lister prints without opening the device (`dfu-util -l`, `lsusb -v`):
 
     alt 0  "FPGA bitstream"
-    alt 1  "FX3 firmware <NET_IMAGE_TAG> rel=3.0 id=<build id> date=<YYYYMMDD>[ dirty] part=CYUSB3014 sdk=1.3.5 sysclk=403200000"
+    alt 1  "FX3 firmware <NET_IMAGE_TAG> rel=3.0 id=<build id> date=<YYYYMMDD>[ dirty] part=CYUSB3014 sdk=1.3.5 sysclk=403200000 feat=0x2f"
 
 The tag, release, build id and date are the image string's (GET_NET_INFO before); part, SDK and SYS_CLK are what
-GET_PART_INFO returned. The string is built at start-up (at most 126 characters). Hosts identify a running net3
+GET_PART_INFO returned; `feat` is GET_NET_INFO's feature word, low byte, in hex (0x2f on net3: NCM, layout B, net2
+heap, build info, bit 5 no vendor data pair). The string is built at start-up (at most 126 characters). Hosts identify a running net3
 firmware by it: the build id equals the one in the image string of the .hex it was built with.
 
 ### DFU_DETACH: back to the boot ROM
