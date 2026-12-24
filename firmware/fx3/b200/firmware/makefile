@@ -31,9 +31,12 @@ NET_LAYOUT_B ?= 1
 B200_NET2 ?= 1
 NET2_DATA_BUFS ?= 1
 NET_MAX_SEGMENT ?= 1514
+# NET_CPU_METER=1 adds a lowest-priority busy-loop thread whose loop count (GET_NET_STATS [44]) measures the CPU share
+# the rest of the firmware takes (../NET_NOTES.md "Who gets the CPU"). Off by default: the chip then never idles.
+NET_CPU_METER ?= 0
 ifeq ($(B200_NET),1)
 SOURCE += b200_net.c
-CCFLAGS += -DB200_NET=1 -DNET_LAYOUT_B=$(NET_LAYOUT_B)
+CCFLAGS += -DB200_NET=1 -DNET_LAYOUT_B=$(NET_LAYOUT_B) -DNET_CPU_METER=$(NET_CPU_METER)
 ifdef NET_MAC_ADDR
 ifneq ($(shell echo '$(NET_MAC_ADDR)' | grep -xE '[0-9A-Fa-f]{12}'),$(NET_MAC_ADDR))
 $(error NET_MAC_ADDR must be 12 hex digits)

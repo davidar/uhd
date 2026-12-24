@@ -160,6 +160,30 @@ CyBool_t net_class_request(uint8_t bRequestType, uint8_t bRequest, uint16_t wVal
                            uint16_t wLength);   /* CyTrue if handled (answered or stalled) */
 CyBool_t net_vreq(uint8_t bRequest, uint16_t wValue, uint16_t wIndex, uint16_t wLength, uint8_t fx3_state);
 void net_tick(void);                            /* thread_main_app, every CHECK_POWER_STATE_SLEEP_TIME */
+
+/* B200_VREQ_GET_NET_STATS (NET_NOTES.md "Who gets the CPU"): where the CPU goes while the host floods the NCM OUT
+ * endpoint. Little-endian, NET_STATS_LEN bytes; wValue 1 also clears the maxima after the read.
+ *   [0] u32 magic, [4] u16 version, [6] u16 length, [8] u32 CyU3PGetTime() at the read (ms ticks)
+ *   [12] main thread loops, [16] max gap between them (ms; nominal CHECK_POWER_STATE_SLEEP_TIME)
+ *   [20] watchdog timer callbacks, [24] max gap between them (ms; nominal WATCHDOG_TIMEOUT / 4)
+ *   [28] LPM request callbacks, [32] PIB error callbacks, [36] the last PIB error argument, [40] msg() calls
+ *   [44] CPU meter loops (0 without NET_CPU_METER), [48] max gap the meter thread (lowest priority) did not run (ms)
+ *   [52] USB event callbacks, [56] u16 x NET_STATS_NEV: callbacks per CyU3PUsbEventType_t value (saturating) */
+#define NET_STATS_MAGIC             0x3154534E                  /* "NST1" */
+#define NET_STATS_VERSION           1
+#define NET_STATS_NEV               36
+#define NET_STATS_LEN               (56 + 2 * NET_STATS_NEV)
+#ifndef NET_CPU_METER
+#define NET_CPU_METER               0                           /* 1: a busy loop at the lowest priority counts idle time */
+#endif
+void net_stat_main_loop(void);
+void net_stat_wdt(void);
+void net_stat_usb_event(uint32_t type);
+void net_stat_lpm(void);
+void net_stat_pib(uint16_t arg);
+void net_stat_msg(void);
+CyBool_t net_stat_quiet(uint32_t count);        /* CyTrue once a callback's msg() has run 8 times: count, do not format */
+void net_cpu_meter_start(void);
 #if B200_NET2
 void net_note_data_pair(uint16_t count, uint16_t size);  /* b200_fw_start: what the data pair got (NET_INFO [49], [60]) */
 extern const char net_build_id[];               /* "b200-net2 ..." in the image, for tools that classify a hex file */

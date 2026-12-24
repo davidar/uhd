@@ -419,6 +419,9 @@ void msg(const char* str, ...) {
 
     ++log_count;
     log_count %= 10000;
+#if B200_NET
+    net_stat_msg();
+#endif
 
     va_start(args, str);
 
@@ -1466,6 +1469,9 @@ CY_U3P_DMA_CB_CONS_SUSP |   // For 'CyU3PDmaChannelSetSuspend' below
  * We are _not_ handling SUSPEND or CONNECT.
  */
 void event_usb_callback (CyU3PUsbEventType_t event_type, uint16_t event_data) {
+#if B200_NET
+    net_stat_usb_event((uint32_t)event_type);
+#endif
 
     switch(event_type) {
         case CY_U3P_USB_EVENT_SETCONF:
@@ -2102,6 +2108,7 @@ CyBool_t usb_setup_callback(uint32_t data0, uint32_t data1) {
 
 #if B200_NET
             case B200_VREQ_GET_NET_INFO:
+            case B200_VREQ_GET_NET_STATS:
             case B200_VREQ_SET_NET_CARRIER: {
                 handled = net_vreq(bRequest, wValue, wIndex, wLength, g_fx3_state);
                 break;
@@ -2131,6 +2138,13 @@ CyBool_t usb_setup_callback(uint32_t data0, uint32_t data1) {
  * tries to trigger an exit back to U0.
  */
 CyBool_t lpm_request_callback(CyU3PUsbLinkPowerMode link_mode) {
+#if B200_NET
+    /* counted (GET_NET_STATS); formatted only the first few times: a host that keeps asking for U1/U2 must not make
+     * every request cost a vsnprintf under the log lock */
+    static uint32_t n_lpm;
+    net_stat_lpm();
+    if (!net_stat_quiet(++n_lpm))
+#endif
     msg("! lpm_request_callback = %i", link_mode);
     return
 //#ifdef PREVENT_LOW_POWER_MODE
@@ -2144,6 +2158,11 @@ CyBool_t lpm_request_callback(CyU3PUsbLinkPowerMode link_mode) {
 /* Callback function to check for PIB ERROR*/
 void gpif_error_cb(CyU3PPibIntrType cbType, uint16_t cbArg)
 {
+#if B200_NET
+    static uint32_t n_pib;
+    net_stat_pib(cbArg);
+    if (net_stat_quiet(++n_pib)) return;    /* counted; formatted only the first few times */
+#endif
     if (cbType==CYU3P_PIB_INTR_ERROR)
     {
         switch (CYU3P_GET_PIB_ERROR_TYPE(cbArg))
@@ -2670,7 +2689,7 @@ void thread_fpga_config_entry(uint32_t input) {
  */
 #if B200_NET
 static CyU3PTimer g_wdt_timer;
-static void wdt_timer_cb(uint32_t arg) { (void)arg; CyU3PSysWatchDogClear(); }
+static void wdt_timer_cb(uint32_t arg) { (void)arg; CyU3PSysWatchDogClear(); net_stat_wdt(); }
 #endif
 
 void thread_main_app_entry(uint32_t input) {
@@ -2681,6 +2700,7 @@ void thread_main_app_entry(uint32_t input) {
         CyU3PSysWatchDogClear();
         CyU3PThreadSleep(CHECK_POWER_STATE_SLEEP_TIME);
 #if B200_NET
+        net_stat_main_loop();
         net_tick();
 #endif
 #ifdef PREVENT_LOW_POWER_MODE
@@ -3220,6 +3240,9 @@ void CyFxApplicationDefine(void) {
                               CYU3P_NO_TIME_SLICE,
                               CYU3P_AUTO_START);
 #endif // ENABLE_FPGA_SB
+#if B200_NET
+    net_cpu_meter_start();                  /* NET_CPU_METER builds only (b200_net.h) */
+#endif
 }
 
 

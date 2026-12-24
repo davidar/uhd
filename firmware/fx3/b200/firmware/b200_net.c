@@ -191,6 +191,7 @@ static void put16(uint8_t *p, uint16_t v) { p[0] = LO(v); p[1] = HI(v); }
 static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
 static uint32_t get32(const uint8_t *p) { return p[0] | (p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 static void chk(CyU3PReturnStatus_t s) { if (s != CY_U3P_SUCCESS) n_dma_err++; }
+static CyBool_t net_stats_vreq(uint16_t wValue, uint16_t wLength);
 
 #if B200_NET2
 /* In the image's read-only data: host tools tell a net2 hex from a net hex without loading it (the running firmware
@@ -574,6 +575,7 @@ CyBool_t net_class_request(uint8_t bRequestType, uint8_t bRequest, uint16_t wVal
 CyBool_t net_vreq(uint8_t bRequest, uint16_t wValue, uint16_t wIndex, uint16_t wLength, uint8_t fx3_state)
 {
     (void)wIndex;
+    if (bRequest == B200_VREQ_GET_NET_STATS) return net_stats_vreq(wValue, wLength);
     if (bRequest == B200_VREQ_GET_NET_INFO) {
         static uint8_t info[NET_INFO_LEN] __attribute__ ((aligned (32)));
         uint16_t len = NET_INFO_LEN;
@@ -629,6 +631,74 @@ CyBool_t net_vreq(uint8_t bRequest, uint16_t wValue, uint16_t wIndex, uint16_t w
         return CyTrue;
     }
     return CyFalse;
+}
+
+/* ---- where the CPU goes (B200_VREQ_GET_NET_STATS, b200_net.h) -------------------------------------------------
+ * Plain word increments from any context (callbacks, timer, threads); a torn read of a maximum is harmless. */
+static volatile uint32_t st_main, st_main_gap, st_main_t, st_wdt, st_wdt_gap, st_wdt_t, st_lpm, st_pib, st_pib_arg;
+static volatile uint32_t st_msg, st_meter, st_meter_gap, st_ev;
+static volatile uint16_t st_ev_type[NET_STATS_NEV];
+
+static void gap(volatile uint32_t *last, volatile uint32_t *mx)
+{
+    uint32_t now = CyU3PGetTime(), d = now - *last;
+    if (*last && d > *mx) *mx = d;
+    *last = now;
+}
+
+void net_stat_main_loop(void) { st_main++; gap(&st_main_t, &st_main_gap); }
+void net_stat_wdt(void) { st_wdt++; gap(&st_wdt_t, &st_wdt_gap); }
+void net_stat_lpm(void) { st_lpm++; }
+void net_stat_pib(uint16_t arg) { st_pib++; st_pib_arg = arg; }
+void net_stat_msg(void) { st_msg++; }
+void net_stat_usb_event(uint32_t type)
+{
+    st_ev++;
+    if (type < NET_STATS_NEV && st_ev_type[type] != 0xFFFF) st_ev_type[type]++;
+}
+CyBool_t net_stat_quiet(uint32_t count) { return count > 8 ? CyTrue : CyFalse; }
+
+#if NET_CPU_METER
+/* The lowest-priority thread spins and counts: its loops per second against an idle chip give the CPU share every
+ * other thread, callback and interrupt took; its longest gap says how long the busiest stretch held it off. */
+static CyU3PThread meter_thread;
+static void meter_entry(uint32_t arg)
+{
+    uint32_t last = CyU3PGetTime();
+    (void)arg;
+    for (;;) {
+        uint32_t now = CyU3PGetTime(), d = now - last;
+        if (d > st_meter_gap) st_meter_gap = d;
+        last = now;
+        st_meter++;
+    }
+}
+void net_cpu_meter_start(void)
+{
+    void *stack = CyU3PMemAlloc(0x400);
+    if (stack != NULL)
+        CyU3PThreadCreate(&meter_thread, "700:NET meter", meter_entry, 0, stack, 0x400, 15, 15, CYU3P_NO_TIME_SLICE,
+                          CYU3P_AUTO_START);
+}
+#else
+void net_cpu_meter_start(void) {}
+#endif
+
+static CyBool_t net_stats_vreq(uint16_t wValue, uint16_t wLength)
+{
+    static uint8_t b[NET_STATS_LEN] __attribute__ ((aligned (32)));
+    uint16_t len = NET_STATS_LEN, i;
+    CyU3PMemSet(b, 0, sizeof b);
+    put32(b + 0, NET_STATS_MAGIC); put16(b + 4, NET_STATS_VERSION); put16(b + 6, NET_STATS_LEN);
+    put32(b + 8, CyU3PGetTime());
+    put32(b + 12, st_main); put32(b + 16, st_main_gap); put32(b + 20, st_wdt); put32(b + 24, st_wdt_gap);
+    put32(b + 28, st_lpm); put32(b + 32, st_pib); put32(b + 36, st_pib_arg); put32(b + 40, st_msg);
+    put32(b + 44, st_meter); put32(b + 48, st_meter_gap); put32(b + 52, st_ev);
+    for (i = 0; i < NET_STATS_NEV; i++) put16(b + 56 + 2 * i, st_ev_type[i]);
+    if (wValue == 1) { st_main_gap = 0; st_wdt_gap = 0; st_meter_gap = 0; }
+    if (len > wLength) len = wLength;
+    CyU3PUsbSendEP0Data(len, b);
+    return CyTrue;
 }
 
 void net_tick(void)

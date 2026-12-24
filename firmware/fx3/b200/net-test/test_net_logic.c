@@ -135,6 +135,8 @@ UINT _txe_mutex_create(TX_MUTEX *m, CHAR *n, UINT i, UINT size) { (void)m; (void
 UINT _txe_mutex_get(TX_MUTEX *m, ULONG w) { (void)m; (void)w; if (lock_depth++) { printf("model: recursive lock\n"); fails++; } return 0; }
 UINT _txe_mutex_put(TX_MUTEX *m) { (void)m; if (--lock_depth) { printf("model: unbalanced unlock\n"); fails++; } return 0; }
 void msg(const char *s, ...) { (void)s; }
+static ULONG now_ms = 1000;
+ULONG _tx_time_get(VOID) { return now_ms; }
 
 /* ---- helpers -------------------------------------------------------------------------------------------------- */
 static chan_t *chan_by_cons(int cons) { int i; for (i = 0; i < 8; i++) if (ch[i].h && ch[i].created && ch[i].cons == cons) return &ch[i]; return NULL; }
@@ -394,6 +396,26 @@ int main(void)
     net_setintf(NET_DATA_IF, 1);                                    /* a net-aware host selecting alt 1 later */
     CHECK(NCM_IN() && NCM_IN()->running && out_running(), "vendor host: alt 1 afterwards arms OUT with the carrier on");
     CHECK(bad_ops == 0 && heap_free == HEAP_AFTER_DATA_PAIR - 128 - NCM_BYTES, "vendor host: heap %ld", heap_free);
+
+    /* GET_NET_STATS (b200_net.h): layout, counters, maxima, clear on wValue 1 */
+    net_stat_main_loop(); now_ms += 500; net_stat_main_loop(); now_ms += 1700; net_stat_main_loop();
+    net_stat_wdt(); now_ms += 375; net_stat_wdt();
+    net_stat_lpm(); net_stat_pib(0x1234); net_stat_msg(); net_stat_msg();
+    net_stat_usb_event(CY_U3P_USB_EVENT_LNK_RECOVERY); net_stat_usb_event(CY_U3P_USB_EVENT_LNK_RECOVERY);
+    net_stat_usb_event(NET_STATS_NEV + 3);                          /* out of the table: total only */
+    CHECK(vreq(B200_VREQ_GET_NET_STATS, 1, 255, STATE_RUNNING) && ep0_in_len == NET_STATS_LEN, "stats: %d bytes", ep0_in_len);
+    CHECK(le32(ep0_in) == NET_STATS_MAGIC && le16(ep0_in + 4) == NET_STATS_VERSION && le16(ep0_in + 6) == NET_STATS_LEN
+          && le32(ep0_in + 8) == now_ms, "stats: header");
+    CHECK(le32(ep0_in + 12) == 3 && le32(ep0_in + 16) == 1700 && le32(ep0_in + 20) == 2 && le32(ep0_in + 24) == 375,
+          "stats: main loops %u gap %u, wdt %u gap %u", le32(ep0_in + 12), le32(ep0_in + 16), le32(ep0_in + 20), le32(ep0_in + 24));
+    CHECK(le32(ep0_in + 28) == 1 && le32(ep0_in + 32) == 1 && le32(ep0_in + 36) == 0x1234 && le32(ep0_in + 40) == 2
+          && le32(ep0_in + 44) == 0, "stats: lpm / pib / msg / meter");
+    CHECK(le32(ep0_in + 52) == 3 && le16(ep0_in + 56 + 2 * CY_U3P_USB_EVENT_LNK_RECOVERY) == 2, "stats: usb events");
+    vreq(B200_VREQ_GET_NET_STATS, 0, 16, STATE_RUNNING);
+    CHECK(ep0_in_len == 16, "stats: short read");
+    vreq(B200_VREQ_GET_NET_STATS, 0, 255, STATE_RUNNING);
+    CHECK(le32(ep0_in + 16) == 0 && le32(ep0_in + 24) == 0 && le32(ep0_in + 12) == 3, "stats: maxima cleared, counts kept");
+    CHECK(!net_stat_quiet(8) && net_stat_quiet(9), "stats: callbacks format their first 8 messages only");
 
     printf("%d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;

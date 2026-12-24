@@ -121,13 +121,15 @@ GET_NET_INFO and leaves the data interface without channels (the endpoints NAK).
 
 ## Vendor requests
 
-Two vendor request numbers, unused by the vendor firmware and the UHD host (class requests with the same bRequest
-values carry type bits 0x20, never 0x40, so they cannot collide). The vendor-only firmware stalls both.
+Three vendor request numbers, unused by the vendor firmware and the UHD host (class requests with the same bRequest
+values carry type bits 0x20, never 0x40, so they cannot collide). The vendor-only firmware stalls them.
 
 - **0x85 GET_NET_INFO** (device to host): state and counters, below. The firmware answers min(wLength, its length).
 - **0x86 SET_NET_CARRIER** (host to device, no data stage): wValue 1 turns the carrier on, 0 off. On is stalled
   unless the FPGA is configured (state RUNNING), the NTB input size is 16384 and the device is configured. The host
   sends 1 once it knows the loaded FPGA image serves the NCM pair.
+- **0x87 GET_NET_STATS** (device to host): where the CPU goes ("Who gets the CPU", below). wValue 1 clears the
+  maxima after the read.
 
 ### GET_NET_INFO
 
@@ -235,6 +237,41 @@ Net builds therefore also clear the watchdog from a 375 ms ThreadX timer. The ti
 application thread, so thread-level starvation cannot stop the clear, while an interrupt storm or a dead kernel still
 resets the chip, which is what the watchdog is for. With the timer, sustained floods from 1 k to 40 k datagrams/s
 (3 s each) ran without a reset.
+
+## Who gets the CPU
+
+The OUT path itself needs no CPU: EP 0x04 -> PIB socket 2 is an AUTO channel without notifications, so the DMA
+hardware moves every buffer and the firmware never sees a datagram. What does run per event is everything the SDK
+calls back into the application from its own threads: the USB event callback, the LPM request callback and the PIB
+error callback, each of which formats a message with `msg()` (a `vsnprintf` under the log lock) on every call in the
+vendor firmware. A host whose link keeps leaving U0 between transfers, or a PIB thread erroring per buffer, would turn
+a datagram flood into a formatting storm at the callbacks' priority, above the application threads. Which of these (if
+any) fires under a flood has not been read off a board.
+
+Net builds count instead (GET_NET_STATS) and format only the first 8 calls of the LPM and PIB callbacks:
+
+| bytes | content |
+|---|---|
+| 0 | u32 magic 0x3154534E ("NST1") |
+| 4 / 6 | u16 version (1) / u16 length (128) |
+| 8 | u32 CyU3PGetTime() at the read (ms) |
+| 12 / 16 | u32 main-thread loops / longest gap between two (ms; nominal 500) |
+| 20 / 24 | u32 watchdog timer callbacks / longest gap (ms; nominal 375) |
+| 28 | u32 LPM request callbacks |
+| 32 / 36 | u32 PIB error callbacks / the last one's argument |
+| 40 | u32 `msg()` calls |
+| 44 / 48 | u32 CPU meter loops / longest time the meter did not run (ms) |
+| 52 | u32 USB event callbacks |
+| 56 | u16 x 36: USB event callbacks per CyU3PUsbEventType_t value (saturating) |
+
+`NET_CPU_METER=1` builds add a busy-loop thread at priority 15 (below every application thread) that counts loops:
+its rate against an idle chip is the CPU share the rest of the firmware takes, its longest gap the longest stretch it
+was held off. The chip then never idles, so the meter is a measurement build, off by default.
+
+Reading it during a flood: the main-thread gap says whether application threads starve (the original symptom); the
+callback counts say whether the SDK is calling back per datagram; the meter says whether the CPU is busy at all. All
+three quiet under a flood that still slows EP0 would put the cost inside the SDK's own threads, below anything the
+application can see.
 
 ## Building
 
