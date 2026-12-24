@@ -606,6 +606,14 @@ void net_setintf(uint8_t intf, uint8_t alt)
     ncm_alt = alt ? 1 : 0;
     if (ncm_alt == 1) data_start();
     UNLOCK_NET();
+#if B200_NET3
+    /* CDC-NCM 1.0 section 7.2: selecting alternate setting 0 of the data interface resets the function. net3 resets
+     * the FPGA-facing half of it too (net_hook_function_reset: the GPIF restart TOGGLE_GPIF_RESET used to request),
+     * outside the lock (reset_gpif takes it). Linux cdc_ncm selects alternate 0 at every bind, before alternate 1,
+     * so a USB port reset (libusb_reset_device: the kernel unbinds and binds cdc_ncm again) is the host's way to
+     * ask for it without a request of ours. */
+    if (ncm_alt == 0) net_hook_function_reset();
+#endif
 }
 
 CyBool_t net_clear_halt(uint16_t ep)

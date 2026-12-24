@@ -197,6 +197,8 @@ static void host_polls(void) { chan_t *n = NOTIF(); if (n) n->nq = 0; }
 static void info(uint8_t *out) { vreq(B200_VREQ_GET_NET_INFO, 0, 80, STATE_RUNNING); memcpy(out, ep0_in, NET_INFO_LEN); }
 #else
 /* net3: no vendor requests; the carrier follows the FPGA state the configuration thread reports (net_fpga_state). */
+static int function_resets;
+void net_hook_function_reset(void) { function_resets++; CHECK(lock_depth == 0, "function reset hook called with the lock held"); }
 static void net3_carrier_checks(void)
 {
     int ok;
@@ -237,6 +239,17 @@ static void net3_carrier_checks(void)
     net_fw_start(CY_U3P_SUPER_SPEED);
     net_setintf(NET_DATA_IF, 1);
     CHECK(out_running() && notif_state(&ok) == 1 && ok, "net3: after re-configuration the carrier follows the FPGA again");
+    /* NCM function reset (CDC-NCM 7.2): the data interface's alternate 0 asks b200_main for the GPIF restart */
+    function_resets = 0;
+    net_setintf(NET_DATA_IF, 1);
+    net_setintf(NET_COMM_IF, 0);
+    CHECK(function_resets == 0, "net3: alt 1 / the comm interface: no function reset");
+    net_setintf(NET_DATA_IF, 0);
+    CHECK(function_resets == 1 && !NCM_IN() && !NCM_OUT(), "net3: data interface alt 0: function reset, channels gone");
+    net_fpga_state(1);                                              /* what the hook does after reset_gpif */
+    net_setintf(NET_DATA_IF, 1);
+    CHECK(function_resets == 1 && out_running() && notif_state(&ok) == 1 && ok,
+          "net3: alt 1 after the function reset: carrier on, OUT armed (cdc_ncm's bind order)");
     CHECK(!net_clear_halt(0x02) && !net_clear_halt(0x86), "net3: 0x02 / 0x86 not NCM's");
     CHECK(bad_ops == 0, "net3: no DMA call on a missing channel");
 }

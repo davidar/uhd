@@ -208,6 +208,8 @@ CyBool_t net_class_request(uint8_t bRequestType, uint8_t bRequest, uint16_t wVal
 #if B200_NET3
 void net_fpga_state(int running);              /* net3: the carrier follows the FPGA (on once it runs, off at a load) */
 void net_dfu_fpga_loaded(int running, uint32_t hash, uint32_t bytes);   /* net3: DFU alternate 0's name (dfu_hook_fpga_loaded) */
+void net_hook_function_reset(void);             /* net3, implemented by b200_main.c: the data interface went to alternate
+                                                 * 0 (NCM function reset): restart GPIF if an FPGA runs */
 #else
 CyBool_t net_vreq(uint8_t bRequest, uint16_t wValue, uint16_t wIndex, uint16_t wLength, uint8_t fx3_state);
 #endif

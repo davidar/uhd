@@ -2554,6 +2554,21 @@ uint8_t dfu_hook_fpga_fail(void) { return g_fpga_fail_why; }
 
 void dfu_hook_fpga_loaded(int running, uint32_t hash, uint32_t bytes) { net_dfu_fpga_loaded(running, hash, bytes); }
 
+/* NCM function reset (net_setintf: the host selected the data interface's alternate 0): restart the FPGA's GPIF side
+ * as TOGGLE_GPIF_RESET did (FPGA reset line pulse, GPIF state machine restart, endpoints flushed), only while an FPGA
+ * runs; the FPGA's configuration and everything outside its gpif domain are untouched. Runs on the USB thread, like
+ * the vendor request it replaces (reset_gpif sleeps FPGA_RESET_SETTLING_TIME there). reset_gpif drops the carrier;
+ * the FPGA still runs, so it comes back (net_fpga_state) for the host's alternate 1. */
+static uint32_t g_function_resets;
+void net_hook_function_reset(void)
+{
+    if (g_fx3_state != STATE_RUNNING) return;
+    g_function_resets++;
+    msg("NCM function reset: GPIF restart (#%d)", g_function_resets);
+    reset_gpif();
+    net_fpga_state(1);
+}
+
 int dfu_hook_fpga_write(const uint8_t *buf, uint16_t len)
 {
     CyU3PReturnStatus_t r;

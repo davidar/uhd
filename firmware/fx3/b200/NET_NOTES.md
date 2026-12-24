@@ -327,10 +327,10 @@ use them for NCM IN). GET_NET_INFO reports release 0x0300, feature bit 5 (no dat
 
 ## DFU (net3): no vendor requests
 
-net3 builds answer no B200 vendor request at all (every one is stalled): no bitstream requests, FPGA status, hashes,
-GPIF or FX3 reset, EEPROM access, SET_CONFIG, log or counter reads, GET_NET_INFO, SET_NET_CARRIER, GET_PART_INFO. In
-their place is a USB DFU 1.1 interface, if2 after the NCM function: class FE / subclass 01 / protocol 02 (DFU mode,
-always: there is no run-time mode), no endpoints, functional descriptor bmAttributes 0x0D (download, manifestation
+net3 builds answer no B200 vendor request at all (every one is stalled): no bitstream requests, FPGA status, hashes
+(alternate 0's name instead), GPIF reset (the NCM function reset instead) or FX3 reset, EEPROM access, SET_CONFIG, log
+or counter reads, GET_NET_INFO, SET_NET_CARRIER, GET_PART_INFO. In their place is a USB DFU 1.1 interface, if2 after
+the NCM function: class FE / subclass 01 / protocol 02 (DFU mode, always: there is no run-time mode), no endpoints, functional descriptor bmAttributes 0x0D (download, manifestation
 tolerant, will detach; no upload), wDetachTimeOut 1000 ms, wTransferSize `DFU_XFER_SIZE` (default 4096, a make variable), bcdDFUVersion 1.10.
 Linux binds no driver to it; `dfu-util` (or any DFU 1.1 host) talks to it through usbfs.
 
@@ -401,6 +401,27 @@ it, though the FPGA may still be configured: the host then loads again, which is
 pointer, so the next GET_DESCRIPTOR returns the new name; it is changed only on the USB thread, which also serves
 GET_DESCRIPTOR. What it cannot see: the FPGA losing its configuration by other means (JTAG, a supply dip on the FPGA
 alone); a host should still check that the image answers before trusting it.
+
+### GPIF restart: the NCM function reset
+
+TOGGLE_GPIF_RESET went with the vendor requests. Its job, restarting the FPGA's GPIF side without reloading the FPGA
+(reset line pulse, GPIF state machine restart, DMA channels reset, endpoints flushed: `reset_gpif`), now hangs on a
+standard event instead of a request: CDC-NCM 1.0 section 7.2 has the host reset the function by selecting
+alternate setting 0 of the data interface, and on net3 that reset includes the FPGA-facing half of the function. When
+the data interface goes to alternate 0 while an FPGA runs (`g_fx3_state` RUNNING), the firmware runs `reset_gpif` and
+then lets the carrier follow the still-running FPGA again (it is up once the host selects alternate 1). Nothing happens
+while no FPGA runs or a load is in progress.
+
+Who triggers it: Linux cdc_ncm selects alternate 0 at every bind, before alternate 1 (cdc_ncm_bind_common toggles
+the setting "to force a reset"), and the USB core selects alternate 0 when it unbinds a driver from a non-zero
+alternate. So each enumeration with a running FPGA (a host reboot or replug with the board powered) restarts GPIF, and
+a host program that wants a restart without root does a USB port reset (libusb_reset_device / USBDEVFS_RESET): the
+kernel unbinds cdc_ncm (it has no pre/post-reset hooks), resets the port and binds it again. The netdev is re-created
+(same MAC, so the same predictable name); the FPGA's configuration and everything outside its gpif domain stay as they
+were. Like the vendor request, `reset_gpif` runs on the USB thread and sleeps its 10 ms settling time there.
+
+Not verified on hardware: that the SDK delivers the SET_INTERFACE event for alternate 0 in every case listed, and the
+time from the port reset to the carrier.
 
 ### DFU_DETACH: back to the boot ROM
 
