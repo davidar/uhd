@@ -339,7 +339,16 @@ CyBool_t dfu_class_request(uint8_t bRequestType, uint8_t bRequest, uint16_t wVal
         st = DFU_ST_IDLE; status = DFU_OK; reset_download();
         CyU3PUsbAckSetup();
         return CyTrue;
-    case DFU_DETACH:                            /* DFU mode only: nothing to detach to */
+    case DFU_DETACH:
+        /* Reset into the boot ROM (a bend of DFU 1.1: this interface is always in DFU mode, where the spec has no
+         * DETACH; here DETACH means "leave this firmware for the Cypress USB boot loader"). Accepted in every state,
+         * so a host can always fall back to the ROM loader and a .hex. The reset follows the status stage
+         * (dfu_hook_reset_to_rom); any download in progress is abandoned first. */
+        if (in) return refuse();
+        reset_download(); st = DFU_ST_IDLE; status = DFU_OK;
+        CyU3PUsbAckSetup();
+        dfu_hook_reset_to_rom();
+        return CyTrue;
     case DFU_UPLOAD:                            /* bitCanUpload is 0 */
     default:
         return refuse();

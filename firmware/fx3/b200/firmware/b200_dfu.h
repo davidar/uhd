@@ -65,8 +65,8 @@ enum {
 
 /* DFU functional descriptor bmAttributes: bitCanDnload, bitManifestationTolerant (the FPGA alternate returns to
  * dfuIDLE after manifestation). No upload, no detach (the interface is always in DFU mode). */
-#define DFU_ATTRIBUTES              0x05
-#define DFU_DETACH_TIMEOUT          1000        /* ms; unused (no DFU_DETACH in DFU mode) */
+#define DFU_ATTRIBUTES              0x0D        /* bitCanDnload | bitManifestationTolerant | bitWillDetach */
+#define DFU_DETACH_TIMEOUT          1000        /* ms; DFU_DETACH resets into the boot ROM well within this */
 
 /* What the FPGA configuration thread reports (dfu_hook_fpga_poll) */
 enum {
@@ -107,6 +107,8 @@ uint8_t dfu_hook_fpga_fail(void);               /* DFU_ERR_* why that session fa
 int dfu_hook_fpga_write(const uint8_t *buf, uint16_t len);     /* 0 ok, else the SPI write failed */
 uint8_t *dfu_hook_stage_alloc(uint32_t *size);  /* next staging chunk (word aligned, *size a multiple of 4), or NULL */
 void dfu_hook_stage_release(void);              /* the download ended without a jump: give the chunks back */
+void dfu_hook_reset_to_rom(void);              /* reset the chip into the boot ROM, after this request's status
+                                                 * stage; returns at once */
 void dfu_hook_fw_manifest(const dfu_seg_t *segs, int n, uint32_t entry);   /* copy + warm reset, after this
                                                                              * request's status stage; no return */
 

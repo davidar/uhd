@@ -329,9 +329,9 @@ use them for NCM IN). GET_NET_INFO reports release 0x0300, feature bit 5 (no dat
 
 net3 builds answer no B200 vendor request at all (every one is stalled): no bitstream requests, FPGA status, hashes,
 GPIF or FX3 reset, EEPROM access, SET_CONFIG, log or counter reads, GET_NET_INFO, SET_NET_CARRIER, GET_PART_INFO. In
-their place is a USB DFU 1.1 interface, if2 after the NCM function: class FE / subclass 01 / protocol 02 (DFU mode;
-there is no run-time mode to detach from), no endpoints, functional descriptor bmAttributes 0x05 (download,
-manifestation tolerant; no upload), wTransferSize `DFU_XFER_SIZE` (default 4096, a make variable), bcdDFUVersion 1.10.
+their place is a USB DFU 1.1 interface, if2 after the NCM function: class FE / subclass 01 / protocol 02 (DFU mode,
+always: there is no run-time mode), no endpoints, functional descriptor bmAttributes 0x0D (download, manifestation
+tolerant, will detach; no upload), wDetachTimeOut 1000 ms, wTransferSize `DFU_XFER_SIZE` (default 4096, a make variable), bcdDFUVersion 1.10.
 Linux binds no driver to it; `dfu-util` (or any DFU 1.1 host) talks to it through usbfs.
 
 **Alternate setting 0: FPGA bitstream.** The first DFU_DNLOAD block starts a configuration session in the FPGA thread
@@ -387,3 +387,22 @@ indexes 5 and 6), which any USB lister prints without opening the device (`dfu-u
 The tag, release, build id and date are the image string's (GET_NET_INFO before); part, SDK and SYS_CLK are what
 GET_PART_INFO returned. The string is built at start-up (at most 126 characters). Hosts identify a running net3
 firmware by it: the build id equals the one in the image string of the .hex it was built with.
+
+### DFU_DETACH: back to the boot ROM
+
+DFU_DETACH resets the chip into the Cypress USB boot loader: the same `CyU3PDeviceReset(CyFalse)` the RESET_DEVICE
+vendor request made, run from a timer 50 ms after the request so its status stage goes out first. It is accepted in
+every DFU state (a download in progress is abandoned), so a host can always fall back to the ROM loader and a .hex,
+whatever this firmware's DFU state. This bends DFU 1.1: the interface is always in DFU mode, where the spec has no
+DETACH (it belongs to run-time mode and means "re-enumerate in DFU mode"); here it means "leave this firmware".
+bitWillDetach is set because the device leaves the bus by itself: the host must not wait for or send a bus reset.
+`dfu-util -e` sends DFU_DETACH (how it treats a device that already reports DFU mode is not checked here).
+
+### EEPROM and MAC
+
+No EEPROM request and no EEPROM alternate: nothing writes the board EEPROM. It is read only, by the boot ROM and by
+this firmware's start-up (VID/PID and the serial number for the descriptors), exactly as before.
+
+The iMACAddress stays the `NET_MAC_ADDR` build option (the EEPROM is not consulted); a build script that keeps a
+record of each image should store the MAC it built with.
+

@@ -58,6 +58,8 @@ uint8_t *dfu_hook_stage_alloc(uint32_t *size)
     return pool[pool_used++];
 }
 void dfu_hook_stage_release(void) { releases++; pool_used = 0; }
+static int rom_resets, rom_after_ack;
+void dfu_hook_reset_to_rom(void) { rom_resets++; rom_after_ack = ep0_ack; }
 void dfu_hook_fw_manifest(const dfu_seg_t *segs, int n, uint32_t entry)
 {
     manifests++; man_segs = segs; man_n = n; man_entry = entry; man_after_status = ep0_in_len == 6 && ep0_in[4] == DFU_ST_MANIFEST;
@@ -210,7 +212,10 @@ int main(void)
     s = getstatus(&status, NULL);
     CHECK(status == DFU_ERR_STALLEDPKT, "errSTALLEDPKT");
     req(OUT_IF, DFU_CLRSTATUS, 0, 0);
-    CHECK(req(OUT_IF, DFU_DETACH, 1000, 0) && ep0_stall == 1, "DETACH stalled (DFU mode)");
+    CHECK(req(OUT_IF, DFU_DETACH, 1000, 0) && ep0_stall == 0 && ep0_ack == 1 && rom_resets == 1 && rom_after_ack == 1,
+          "DETACH: acked, then the reset into the boot ROM (after the status stage)");
+    CHECK(getstate() == DFU_ST_IDLE, "DETACH leaves dfuIDLE behind");
+    CHECK(req(IN_IF, DFU_DETACH, 0, 0) && ep0_stall == 1 && rom_resets == 1, "DETACH as an IN request stalled, no reset");
     req(OUT_IF, DFU_CLRSTATUS, 0, 0);
     CHECK(req(OUT_IF, DFU_CLRSTATUS, 0, 0) && ep0_stall == 1, "CLRSTATUS outside dfuERROR stalled");
     req(OUT_IF, DFU_CLRSTATUS, 0, 0);
@@ -219,6 +224,17 @@ int main(void)
     req(OUT_IF, DFU_CLRSTATUS, 0, 0);
     CHECK(req(IN_IF, DFU_GETSTATUS, 0, 4) && ep0_stall == 1, "GETSTATUS with wLength 4 stalled");
     req(OUT_IF, DFU_CLRSTATUS, 0, 0);
+
+    /* --- DETACH works from any state: mid-download, and from dfuERROR --- */
+    fpga_phase = DFU_FPGA_ACCEPT;
+    dnload(0, blk, 64); getstatus(NULL, NULL);
+    i = releases;
+    CHECK(req(OUT_IF, DFU_DETACH, 1000, 0) && !ep0_stall && rom_resets == 2 && getstate() == DFU_ST_IDLE,
+          "DETACH mid-download: download abandoned, reset into the ROM");
+    req(IN_IF, DFU_UPLOAD, 0, 64);                       /* -> dfuERROR */
+    CHECK(getstate() == DFU_ST_ERROR && req(OUT_IF, DFU_DETACH, 1000, 0) && !ep0_stall && rom_resets == 3,
+          "DETACH from dfuERROR");
+    (void)i;
 
     /* --- bus reset / SET_INTERFACE abandon a download --- */
     fpga_phase = DFU_FPGA_ACCEPT;

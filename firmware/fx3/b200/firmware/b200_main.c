@@ -2668,6 +2668,23 @@ static void dfu_jump_cb(uint32_t arg)
     for (;;) ;
 }
 
+/* DFU_DETACH: the same reset RESET_DEVICE made (CyU3PDeviceReset(CyFalse): a full chip reset, so the boot ROM starts
+ * from scratch, reads the EEPROM's VID/PID and enumerates as the USB boot loader), from a timer 50 ms after the request
+ * so its status stage goes out first. */
+static CyU3PTimer g_dfu_rom_timer;
+static void dfu_rom_cb(uint32_t arg)
+{
+    (void)arg;
+    msg("dfu: DFU_DETACH: resetting into the boot ROM");
+    CyU3PThreadSleep(5);
+    CyU3PDeviceReset(CyFalse);
+}
+
+void dfu_hook_reset_to_rom(void)
+{
+    CyU3PTimerCreate(&g_dfu_rom_timer, dfu_rom_cb, 0, 50, 0, CYU3P_AUTO_ACTIVATE);
+}
+
 void dfu_hook_fw_manifest(const dfu_seg_t *segs, int n, uint32_t entry)
 {
     g_dfu_segs = segs; g_dfu_nsegs = n; g_dfu_entry = entry;
