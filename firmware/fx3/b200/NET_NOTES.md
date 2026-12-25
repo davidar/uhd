@@ -382,25 +382,40 @@ With the vendor requests gone, the firmware's identity is in the iInterface stri
 indexes 5 and 6), which any USB lister prints without opening the device (`dfu-util -l`, `lsusb -v`):
 
     alt 0  "FPGA bitstream"                                            (no image known to run)
-           "FPGA bitstream running hash=<8 hex> bytes=<n>"            (after a DFU load reached DONE + GPIF)
-    alt 1  "FX3 firmware <NET_IMAGE_TAG> rel=3.0 id=<build id> date=<YYYYMMDD>[ dirty] part=CYUSB3014 sdk=1.3.5 sysclk=403200000 feat=0x6f"
+           "FPGA bitstream running sha256=<8 hex> bytes=<n>"          (after a DFU load reached DONE + GPIF)
+    alt 1  "FX3 firmware <NET_IMAGE_TAG> rel=3.0 id=<build id> date=<YYYYMMDD>[ dirty] part=CYUSB3014 sdk=1.3.5 sysclk=403200000 feat=0xef"
 
 The tag, release, build id and date are the image string's (GET_NET_INFO before); part, SDK and SYS_CLK are what
-GET_PART_INFO returned; `feat` is GET_NET_INFO's feature word, low byte, in hex (0x6f on net3: NCM, layout B, net2
-heap, build info, bit 5 no vendor data pair, bit 6 alternate 0 names the running bitstream). The string is built at start-up (at most 126 characters). Hosts identify a running net3
+GET_PART_INFO returned; `feat` is GET_NET_INFO's feature word, low byte, in hex (0xef on net3: NCM, layout B, net2
+heap, build info, bit 5 no vendor data pair, bit 6 alternate 0 names the running bitstream, bit 7 by its SHA-256;
+builds 751f20c..bef9491 said 0x6f and named a different hash as `hash=`). The string is built at start-up (at most 126 characters). Hosts identify a running net3
 firmware by it: the build id equals the one in the image string of the .hex it was built with.
 
 **Which bitstream runs** (alternate 0's name). The vendor builds kept a host-supplied hash (SET_FPGA_HASH /
-GET_FPGA_HASH) so a host could skip loading an image that already runs. net3 computes that same hash itself, UHD's
-`generate_hash` (boost hash_combine over the file's bytes as signed chars), over every byte of the alternate 0 download,
-padding after DONE included, so it equals the hash of the file sent. When manifestation completes (DONE, GPIF running)
-alternate 0's name becomes `FPGA bitstream running hash=<8 hex> bytes=<n>` (feature bit 6 in alternate 1's `feat`
-tells a host that the plain `FPGA bitstream` means "nothing known to run", not an older net3 build that never names); it goes back to `FPGA bitstream` when the
+GET_FPGA_HASH) so a host could skip loading an image that already runs. net3 computes the image's name itself: the
+SHA-256 (FIPS 180-4, b200_sha256.c) of every byte of the alternate 0 download, padding after DONE included, so it
+equals the SHA-256 of the file sent; the name carries the first 4 digest bytes as 8 hex digits, the first 8 digits
+`sha256sum` prints, which is also what the host's image ledger records as an image's `fpga_hash`. When manifestation
+completes (DONE, GPIF running) alternate 0's name becomes `FPGA bitstream running sha256=<8 hex> bytes=<n>` (feature
+bit 6 in alternate 1's `feat` tells a host that the plain `FPGA bitstream` means "nothing known to run", not an older
+net3 build that never names; bit 7 says the name is the SHA-256 form); it goes back to `FPGA bitstream` when the
 next download begins (whatever its outcome) and at every firmware start (an FX3 reset or an alternate 1 jump forgets
 it, though the FPGA may still be configured: the host then loads again, which is safe). The driver keeps the string's
 pointer, so the next GET_DESCRIPTOR returns the new name; it is changed only on the USB thread, which also serves
 GET_DESCRIPTOR. What it cannot see: the FPGA losing its configuration by other means (JTAG, a supply dip on the FPGA
 alone); a host should still check that the image answers before trusting it.
+
+*Cost of the hash.* It runs on the USB thread inside each DNLOAD (4096 bytes, 64 SHA-256 blocks). `compress` is built
+at -O2 whatever the build level (the firmware builds -O0 with DEBUG). In the fx3-build.sh build (CodeSourcery gcc 4.8,
+arm926ej-s) it is ~3,500 instructions per 64-byte block (16 unscheduled rounds ~29 each, 48 scheduled rounds ~58, the
+byte loads ~190), of which ~1,250 are loads/stores: the eight working variables and the schedule do not fit the free
+registers. Estimated, not measured on the chip: the D-cache is off (CyU3PDeviceCacheControl(CyTrue, CyFalse, CyFalse)),
+so every load/store goes to SYSMEM; at 1 cycle per ALU instruction and 3-5 per memory access that is ~6,000-8,500
+cycles per block, 1.9-2.7 ms per 4 KiB DFU block at the 201.6 MHz CPU clock, 4.5-6.4 s over a 9.6 MB bitstream
+(2,343 blocks). The load itself takes at least ~6.2 s (per block 1.64 ms of 20 MHz SPI plus the 1 ms sleep after it),
+so the hash makes a full load roughly 1.7-2x as long; a load the name lets the host skip costs nothing. The first board
+load gives the real figure (the "dfu: FPGA running" log line and the host's load time). If it matters:
+hash in the 1 ms sleep after each SPI write (the sleep only lets the SPI FIFO drain), or an assembly `compress`.
 
 ### GPIF restart: the NCM function reset
 

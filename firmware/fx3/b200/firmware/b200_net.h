@@ -157,6 +157,7 @@
 #define NET_FEATURE_BUILD_INFO      (1u << 3)                   /* bytes 64..79: build id, release, flags */
 #define NET_FEATURE_NO_DATA_PAIR    (1u << 5)                   /* net3: no vendor data pair (bit 4: OUT NTB bundling) */
 #define NET_FEATURE_DFU_FPGA_NAME   (1u << 6)                   /* net3: DFU alternate 0 names the running bitstream */
+#define NET_FEATURE_DFU_FPGA_SHA256 (1u << 7)                   /* net3: ... by its SHA-256 prefix ("sha256=") */
 #define NET_GENERATION              (B200_NET2 ? 2 : 1)         /* NET_INFO [48] on net2 (the DMA heap generation) */
 
 /* Build identity (NET_INFO [64..79], version 3). The build passes NET_BUILD_ID (the firmware tree's git commit, first

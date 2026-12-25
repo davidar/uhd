@@ -107,7 +107,7 @@ uint8_t dfu_hook_fpga_fail(void);               /* DFU_ERR_* why that session fa
 int dfu_hook_fpga_write(const uint8_t *buf, uint16_t len);     /* 0 ok, else the SPI write failed */
 uint8_t *dfu_hook_stage_alloc(uint32_t *size);  /* next staging chunk (word aligned, *size a multiple of 4), or NULL */
 void dfu_hook_stage_release(void);              /* the download ended without a jump: give the chunks back */
-void dfu_hook_fpga_loaded(int running, uint32_t hash, uint32_t bytes);   /* running 1: the image with UHD's hash `hash`
+void dfu_hook_fpga_loaded(int running, uint32_t hash, uint32_t bytes);   /* running 1: the image whose SHA-256 starts `hash`
                                                  * (bytes long) runs; 0: a download began, nothing is known */
 void dfu_hook_reset_to_rom(void);              /* reset the chip into the boot ROM, after this request's status
                                                  * stage; returns at once */

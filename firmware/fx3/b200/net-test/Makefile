@@ -44,8 +44,8 @@ $(OUT)/test_net3_logic_id: $(NET2_SRC) | $(OUT)
 	$(CC) $(CFLAGS) -DNET_LAYOUT_B=1 -DB200_NET2=1 -DB200_NET3=1 -DNET_BUILD_ID=0x1234abcdu '-DNET_BUILD_ID_HEX="1234abcd"' \
 	    -DNET_BUILD_DATE=20261224u -DNET_BUILD_DIRTY=1 '-DNET_IMAGE_TAG="test-net3"' $(INC) -o $@ test_net_logic.c ../firmware/b200_net.c
 # net3's DFU interface (b200_dfu.c)
-$(OUT)/test_dfu_logic: test_dfu_logic.c ../firmware/b200_dfu.c ../firmware/b200_dfu.h | $(OUT)
-	$(CC) $(CFLAGS) -DB200_NET2=1 -DB200_NET3=1 $(INC) -o $@ test_dfu_logic.c ../firmware/b200_dfu.c
+$(OUT)/test_dfu_logic: test_dfu_logic.c ../firmware/b200_dfu.c ../firmware/b200_dfu.h ../firmware/b200_sha256.c ../firmware/b200_sha256.h | $(OUT)
+	$(CC) $(CFLAGS) -DB200_NET2=1 -DB200_NET3=1 $(INC) -o $@ test_dfu_logic.c ../firmware/b200_dfu.c ../firmware/b200_sha256.c
 $(OUT):
 	mkdir -p $@
 

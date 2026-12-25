@@ -222,7 +222,7 @@ static void chk(CyU3PReturnStatus_t s) { if (s != CY_U3P_SUCCESS) n_dma_err++; }
 
 /* GET_NET_INFO [8] features (vendor builds); net3 names them in the DFU firmware alternate instead ("feat=0x..") */
 #define NET_FEATURES    (NET_FEATURE_NCM | (NET_LAYOUT_B ? NET_FEATURE_LAYOUT_B : 0) \
-                         | (B200_NET2 ? NET_FEATURE_NET2 | NET_FEATURE_BUILD_INFO : 0) | (B200_NET3 ? NET_FEATURE_NO_DATA_PAIR | NET_FEATURE_DFU_FPGA_NAME : 0))
+                         | (B200_NET2 ? NET_FEATURE_NET2 | NET_FEATURE_BUILD_INFO : 0) | (B200_NET3 ? NET_FEATURE_NO_DATA_PAIR | NET_FEATURE_DFU_FPGA_NAME | NET_FEATURE_DFU_FPGA_SHA256 : 0))
 
 #if B200_NET2
 /* In the image's read-only data: host tools tell a net2 hex from a net hex without loading it (the running firmware
@@ -289,16 +289,17 @@ static void utf16_desc(uint8_t *desc, const char *a, int n)
 }
 
 /* Alternate 0's name: "FPGA bitstream" while no image is known to run (start-up, a download in progress or failed),
- * "FPGA bitstream running hash=<8 hex> bytes=<n>" once a DFU download has reached DONE and GPIF runs: the hash is the
- * one the B200 host computes for an image file (UHD generate_hash), so a host compares it with its file's to skip
- * loading an image that already runs. The driver keeps the descriptor's pointer (CyU3PUsbSetDesc copies nothing), so
+ * "FPGA bitstream running sha256=<8 hex> bytes=<n>" once a DFU download has reached DONE and GPIF runs: the first 8
+ * hex digits of the SHA-256 of the bytes downloaded (b200_dfu.c), so a host compares them with its file's
+ * (`sha256sum`) to skip loading an image that already runs. Feature bit 7 says the name uses SHA-256 (751f20c's
+ * builds named a different hash, as "hash="). The driver keeps the descriptor's pointer (CyU3PUsbSetDesc copies nothing), so
  * the next GET_DESCRIPTOR returns the new name; DFU requests and GET_DESCRIPTOR are both served on the USB thread. */
 void net_dfu_fpga_loaded(int running, uint32_t hash, uint32_t bytes)
 {
     char a[64]; int n, cap = sizeof a;
     n = put_str(a, 0, cap, "FPGA bitstream");
     if (running) {
-        n = put_str(a, n, cap, " running hash=");
+        n = put_str(a, n, cap, " running sha256=");
         n = put_hex(a, n, cap, hash, 8);
         n = put_str(a, n, cap, " bytes=");
         n = put_dec(a, n, cap, bytes);
@@ -313,7 +314,7 @@ static void dfu_strings(void)
     uint32_t sysclk = 0, part = (uint32_t)CyU3PDeviceGetPartNumber();
     CyU3PDeviceGetSysClkFreq(&sysclk);
     net_dfu_fpga_loaded(0, 0, 0);
-    /* "FX3 firmware <tag> rel=3.0 id=xxxxxxxx date=YYYYMMDD part=CYUSB3014 sdk=1.3.5 sysclk=403200000 feat=0x6f" */
+    /* "FX3 firmware <tag> rel=3.0 id=xxxxxxxx date=YYYYMMDD part=CYUSB3014 sdk=1.3.5 sysclk=403200000 feat=0xef" */
     n = put_str(a, 0, cap, "FX3 firmware " NET_IMAGE_TAG " rel=" NET_FW_RELEASE_STR " id=" NET_BUILD_ID_HEX " date=");
     n = put_dec(a, n, cap, NET_BUILD_DATE);
     if (NET_BUILD_DIRTY) n = put_str(a, n, cap, " dirty");

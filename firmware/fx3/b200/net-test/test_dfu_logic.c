@@ -15,6 +15,7 @@
 #include "cyu3usb.h"
 #include "cyu3utils.h"
 #include "b200_dfu.h"
+#include "b200_sha256.h"
 
 static int fails, checks;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -64,11 +65,19 @@ void dfu_hook_fpga_loaded(int running, uint32_t hash, uint32_t bytes)
 {
     loaded_calls++; loaded_running = running; loaded_hash = hash; loaded_bytes = bytes;
 }
-/* the host's reference (b2xx-host xport.c xp_hash_bytes = UHD generate_hash) */
-static uint32_t ref_hash(uint32_t h, const uint8_t *p, long n)
+/* SHA-256 known answers (FIPS 180-2 appendix B vectors; digests as `sha256sum` prints them), fed in pieces of
+ * `step` bytes to cover the partial-block paths */
+static int sha_kat(const uint8_t *m, long n, long repeat, int step, const char *want)
 {
-    while (n-- > 0) { uint32_t c = (uint32_t)(int32_t)(int8_t)*p++; h ^= c + 0x9e3779b9u + (h << 6) + (h >> 2); }
-    return h;
+    sha256_t s; uint8_t d[32]; char hex[65]; long r; int i;
+    sha256_init(&s);
+    for (r = 0; r < repeat; r++) {
+        long o;
+        for (o = 0; o < n; o += step) sha256_update(&s, m + o, (uint32_t)(n - o < step ? n - o : step));
+    }
+    sha256_final(&s, d);
+    for (i = 0; i < 32; i++) sprintf(hex + 2 * i, "%02x", d[i]);
+    return strcmp(hex, want) == 0;
 }
 static int rom_resets, rom_after_ack;
 void dfu_hook_reset_to_rom(void) { rom_resets++; rom_after_ack = ep0_ack; }
@@ -141,8 +150,16 @@ int main(void)
     CHECK(s == DFU_ST_IDLE && status == DFU_OK && poll == 0, "GETSTATUS idle: OK, poll 0");
 
     {
-        static const uint8_t v[4] = { 0x00, 0xff, 0x80, 0x7f };
-        CHECK(ref_hash(0, v, 4) == 0x484d52ecu, "reference hash vector (signed chars): %08x", ref_hash(0, v, 4));
+        static const char two[] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        static uint8_t a1000[1000];
+        sha256_t s;
+        memset(a1000, 'a', sizeof a1000);
+        CHECK(sha_kat((const uint8_t *)"", 0, 1, 1, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"), "SHA-256 of nothing");
+        CHECK(sha_kat((const uint8_t *)"abc", 3, 1, 1, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "SHA-256 abc");
+        CHECK(sha_kat((const uint8_t *)two, 56, 1, 7, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"), "SHA-256 two blocks");
+        CHECK(sha_kat(a1000, 1000, 1000, 333, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"), "SHA-256 a million a");
+        sha256_init(&s); sha256_update(&s, (const uint8_t *)"abc", 3);
+        CHECK(sha256_final32(&s) == 0xba7816bfu, "first 4 digest bytes as a big-endian word");
     }
 
     /* --- a bitstream download --- */
@@ -178,13 +195,10 @@ int main(void)
     fpga_phase = DFU_FPGA_RUNNING;
     s = getstatus(&status, &poll);
     CHECK(s == DFU_ST_IDLE && status == DFU_OK, "FPGA running: back to dfuIDLE (manifestation tolerant)");
-    {
-        uint32_t h = 0;
-        for (i = 0; i < 4; i++) h = ref_hash(h, blk, DFU_XFER_SIZE);
-        h = ref_hash(h, blk, 100); h = ref_hash(h, blk, 64);
-        CHECK(loaded_calls == 2 && loaded_running == 1 && loaded_hash == h && loaded_bytes == 4L * DFU_XFER_SIZE + 164,
-              "running: alternate 0 names the hash of every byte sent, padding included (%08x vs %08x, %u bytes)",
-              loaded_hash, h, loaded_bytes);
+    if (DFU_XFER_SIZE == 4096) {     /* sha256sum of the 16548 bytes sent (4 x blk, blk[:100], blk[:64]) starts 915a6d4f */
+        CHECK(loaded_calls == 2 && loaded_running == 1 && loaded_hash == 0x915a6d4fu && loaded_bytes == 4L * DFU_XFER_SIZE + 164,
+              "running: alternate 0 names the SHA-256 of every byte sent, padding included (%08x, %u bytes)",
+              loaded_hash, loaded_bytes);
     }
     CHECK(getstate() == DFU_ST_IDLE, "GETSTATE idle");
 
