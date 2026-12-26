@@ -197,6 +197,7 @@ static void host_polls(void) { chan_t *n = NOTIF(); if (n) n->nq = 0; }
 static void info(uint8_t *out) { vreq(B200_VREQ_GET_NET_INFO, 0, 80, STATE_RUNNING); memcpy(out, ep0_in, NET_INFO_LEN); }
 #else
 /* net3: no vendor requests; the carrier follows the FPGA state the configuration thread reports (net_fpga_state). */
+extern const uint8_t net_usb_ss_config_desc[], net_usb_hs_config_desc[], net_usb_fs_config_desc[];
 static int function_resets;
 void net_hook_function_reset(void) { function_resets++; CHECK(lock_depth == 0, "function reset hook called with the lock held"); }
 static void net3_carrier_checks(void)
@@ -218,7 +219,20 @@ static void net3_carrier_checks(void)
              " feat=0xef", NET_IMAGE_TAG, (unsigned)NET_BUILD_ID, (unsigned)NET_BUILD_DATE, NET_BUILD_DIRTY ? " dirty" : "",
              CYFX_VERSION_MAJOR, CYFX_VERSION_MINOR, CYFX_VERSION_PATCH);
     CHECK(strcmp(a, want) == 0 && str_desc[6][0] == 2 + 2 * strlen(want) && strlen(want) <= 126,
-          "net3: DFU alt 1 name \"%s\"", a);
+          "net3: configuration string \"%s\"", a);
+    {
+        /* every speed: iConfiguration names string 6, and the DFU interface has the one alternate setting */
+        const uint8_t *const cfg[] = { net_usb_ss_config_desc, net_usb_hs_config_desc, net_usb_fs_config_desc };
+        int k;
+        for (k = 0; k < 3; k++) {
+            const uint8_t *c = cfg[k];
+            int len = c[2] | c[3] << 8, o, dfu = 0;
+            for (o = 0; o < len; o += c[o])
+                if (c[o + 1] == 4 && c[o + 5] == 0xFE) dfu += c[o + 3] == 0 && c[o + 8] == 5 ? 1 : 100;
+            CHECK(c[6] == 6 && o == len && dfu == 1, "net3: config %d: iConfiguration %d, length %d/%d, DFU alternates %d",
+                  k, c[6], o, len, dfu);
+        }
+    }
     host_polls();
     CHECK(!out_running() && notif_state(NULL) == -1, "net3: no carrier before an FPGA runs");
     net_fpga_state(1);

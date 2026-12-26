@@ -43,6 +43,7 @@
 #define NET_NOTIFY_ENDPOINT         0x83                        /* interrupt IN, CPU-fed */
 #define NET_NOTIFY_SOCKET           CY_U3P_UIB_SOCKET_CONS_3
 #define NET_MAC_STRING_INDEX        4                           /* iMACAddress */
+#define NET_FW_STRING_INDEX         6                           /* net3: iConfiguration, the firmware's identity (5: DFU) */
 /* iMACAddress value: 12 hex digits, one character each (make NET_MAC_ADDR=...). The default is a locally
  * administered unicast address; give each board its own when several share a host. */
 #ifndef NET_MAC_CHARS

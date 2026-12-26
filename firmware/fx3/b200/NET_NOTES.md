@@ -351,44 +351,28 @@ over a function nothing answers.
 The DFU state machine is b200_dfu.c; it reaches the hardware only through `dfu_hook_*` (b200_main.c), so
 net-test/test_dfu_logic.c runs it against a model.
 
-### Firmware alternate (DFU alternate setting 1)
+### Replacing the FX3 firmware
 
-Alternate setting 1 replaces the running FX3 firmware without the boot ROM's USB loader. The download is a Cypress
-boot image (the format the ROM reads from I2C / SPI: "CY", bImageCTL with bit 0 clear, type 0xB0, records
-{words, address, data}, a { 0, entry } record and the sum of the data words), parsed as it arrives. Every record must
-land in the I-TCM (below 0x4000) or in system RAM below 0x40040000 (code and data of this memory map); the staged copy
-lives above: the 2-stage boot area 0x40078000..0x4007F000 first (28 KiB, unused because the ROM loads this firmware
-directly), then 4 KiB DMA heap buffers. Taking the first chunk stops the NCM function (carrier off, its channels and
-their 72 KiB of buffers freed); an abort, an error or a bus reset gives the chunks back and starts NCM again. Capacity
-is about 28 KiB + the free buffer heap (~175 KiB with NCM stopped); the net3 image is ~182 KiB, so an image much
-larger than today's is refused with errADDRESS before anything is overwritten.
+There is no DFU path for the FX3 firmware itself: DFU_DETACH (below) resets into the boot ROM, and the ROM's USB loader
+takes the new .hex, as at power-up. Builds before this one had an alternate setting 1 that staged a boot image in RAM
+and warm-reset into it.
 
-Manifestation: after the zero-length DNLOAD the next DFU_GETSTATUS answers dfuMANIFEST (bwPollTimeout 500 ms) and arms
-a 50 ms one-shot timer. The timer callback masks interrupts, copies an 80-byte position-independent stub and the
-segment table into the top 4 KiB of RAM, and runs the stub: it copies every staged segment into place, writes the entry
-to 0x40000000 and sets GCTL WARM_BOOT with HARD_RESET_N cleared, exactly the write CyU3PDeviceReset(CyTrue) makes
-(SDK source cyu3device.c). The chip resets every block but keeps RAM; the boot ROM's warm boot jumps to the word at
-0x40000000; the new firmware's startup clears its BSS and runs from scratch, so its .data comes from the image just
-copied (unlike a warm reset of the same image). The device drops off the bus and re-enumerates as the new firmware.
-The alternate is not manifestation tolerant: dfu-util 0.11 prints "unable to read DFU status" for the status read
-that finds the device gone and still exits 0, so a host should check the re-enumerated firmware's identity.
+### Identity in the string descriptors
 
-What this rests on (read, not measured): the ROM's warm-boot path jumping to 0x40000000 for any image, not only the one
-that set it; nothing else in the ROM checking the image on a warm boot.
+With the vendor requests gone, the firmware's identity is the configuration's name (iConfiguration, string index
+6: `lsusb -v`, Linux sysfs `configuration`) and the running bitstream's is the DFU alternate's (iInterface, string
+index 5: `dfu-util -l`, `lsusb -v`):
 
-### Identity in the DFU alternate names
-
-With the vendor requests gone, the firmware's identity is in the iInterface strings of the DFU alternates (string
-indexes 5 and 6), which any USB lister prints without opening the device (`dfu-util -l`, `lsusb -v`):
-
-    alt 0  "FPGA bitstream"                                            (no image known to run)
-           "FPGA bitstream running sha256=<8 hex> bytes=<n>"          (after a DFU load reached DONE + GPIF)
-    alt 1  "FX3 firmware <NET_IMAGE_TAG> rel=3.0 id=<build id> date=<YYYYMMDD>[ dirty] part=CYUSB3014 sdk=1.3.5 sysclk=403200000 feat=0xef"
+    DFU alternate  "FPGA bitstream"                                    (no image known to run)
+                   "FPGA bitstream running sha256=<8 hex> bytes=<n>"  (after a DFU load reached DONE + GPIF)
+    configuration  "FX3 firmware <NET_IMAGE_TAG> rel=3.0 id=<build id> date=<YYYYMMDD>[ dirty] part=CYUSB3014 sdk=1.3.5 sysclk=403200000 feat=0xef"
 
 The tag, release, build id and date are the image string's (GET_NET_INFO before); part, SDK and SYS_CLK are what
 GET_PART_INFO returned; `feat` is GET_NET_INFO's feature word, low byte, in hex (0xef on net3: NCM, layout B, net2
 heap, build info, bit 5 no vendor data pair, bit 6 alternate 0 names the running bitstream, bit 7 by its SHA-256;
-builds 751f20c..bef9491 said 0x6f and named a different hash as `hash=`). The string is built at start-up (at most 126 characters). Hosts identify a running net3
+builds 751f20c..bef9491 said 0x6f and named a different hash as `hash=`). Builds up to e885928 carried the same
+string, also index 6, as the name of a DFU alternate 1 and had iConfiguration 0; no feature bit marks that alternate, a
+host sees it in the descriptors. The string is built at start-up (at most 126 characters). Hosts identify a running net3
 firmware by it: the build id equals the one in the image string of the .hex it was built with.
 
 **Which bitstream runs** (alternate 0's name). The vendor builds kept a host-supplied hash (SET_FPGA_HASH /
@@ -397,10 +381,9 @@ SHA-256 (FIPS 180-4, b200_sha256.c) of every byte of the alternate 0 download, p
 equals the SHA-256 of the file sent; the name carries the first 4 digest bytes as 8 hex digits, the first 8 digits
 `sha256sum` prints, which is also what the host's image ledger records as an image's `fpga_hash`. When manifestation
 completes (DONE, GPIF running) alternate 0's name becomes `FPGA bitstream running sha256=<8 hex> bytes=<n>` (feature
-bit 6 in alternate 1's `feat` tells a host that the plain `FPGA bitstream` means "nothing known to run", not an older
+bit 6 in the configuration string's `feat` tells a host that the plain `FPGA bitstream` means "nothing known to run", not an older
 net3 build that never names; bit 7 says the name is the SHA-256 form); it goes back to `FPGA bitstream` when the
-next download begins (whatever its outcome) and at every firmware start (an FX3 reset or an alternate 1 jump forgets
-it, though the FPGA may still be configured: the host then loads again, which is safe). The driver keeps the string's
+next download begins (whatever its outcome) and at every firmware start (an FX3 reset forgets it, though the FPGA may still be configured: the host then loads again, which is safe). The driver keeps the string's
 pointer, so the next GET_DESCRIPTOR returns the new name; it is changed only on the USB thread, which also serves
 GET_DESCRIPTOR. What it cannot see: the FPGA losing its configuration by other means (JTAG, a supply dip on the FPGA
 alone); a host should still check that the image answers before trusting it.
@@ -442,7 +425,7 @@ time from the port reset to the carrier.
 
 DFU_DETACH resets the chip into the Cypress USB boot loader: the same `CyU3PDeviceReset(CyFalse)` the RESET_DEVICE
 vendor request made, run from a timer 50 ms after the request so its status stage goes out first. It is accepted in
-every DFU state (a download in progress is abandoned), so a host can always fall back to the ROM loader and a .hex,
+every DFU state (a download in progress is abandoned), so a host can always get back to the ROM loader and a .hex,
 whatever this firmware's DFU state. This bends DFU 1.1: the interface is always in DFU mode, where the spec has no
 DETACH (it belongs to run-time mode and means "re-enumerate in DFU mode"); here it means "leave this firmware".
 bitWillDetach is set because the device leaves the bus by itself: the host must not wait for or send a bus reset.
@@ -450,7 +433,7 @@ bitWillDetach is set because the device leaves the bus by itself: the host must 
 
 ### EEPROM and MAC
 
-No EEPROM request and no EEPROM alternate: nothing writes the board EEPROM. It is read only, by the boot ROM and by
+No EEPROM request and no DFU alternate for it: nothing writes the board EEPROM. It is read only, by the boot ROM and by
 this firmware's start-up (VID/PID and the serial number for the descriptors), exactly as before.
 
 The iMACAddress stays the `NET_MAC_ADDR` build option (the EEPROM is not consulted); a build script that keeps a

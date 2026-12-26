@@ -124,9 +124,11 @@ const uint8_t net_dev_qual_desc_[] __attribute__ ((aligned (32))) =
 #define DFU_IFD(a, str)  0x09, CY_U3P_USB_INTRFC_DESCR, DFU_IF, (a), 0x00, 0xFE, 0x01, 0x02, (str)
 #define DFU_FUNCTIONAL   0x09, 0x21, DFU_ATTRIBUTES, LO(DFU_DETACH_TIMEOUT), HI(DFU_DETACH_TIMEOUT), \
                          LO(DFU_XFER_SIZE), HI(DFU_XFER_SIZE), 0x10, 0x01      /* bcdDFUVersion 1.10 */
-#define DFU_PART         , DFU_IFD(DFU_ALT_FPGA, DFU_STR_FPGA), DFU_IFD(DFU_ALT_FW, DFU_STR_FW), DFU_FUNCTIONAL
+#define DFU_PART         , DFU_IFD(DFU_ALT_FPGA, DFU_STR_FPGA), DFU_FUNCTIONAL
 #define DFU_LEN          (9 * DFU_NUM_ALTS + 9)
+#define CFG_STRING       NET_FW_STRING_INDEX        /* iConfiguration: the firmware's identity (dfu_strings) */
 #else
+#define CFG_STRING       0x00
 #define DFU_PART
 #define DFU_LEN          0
 #endif
@@ -134,7 +136,7 @@ const uint8_t net_dev_qual_desc_[] __attribute__ ((aligned (32))) =
 #define CFG_LEN_SS  (9 + VENDOR_LEN_SS + 8 + 9 + NCM_FUNCTIONAL_LEN + 7 + 6 + 9 + 9 + 13 + 13 + DFU_LEN)
 #define CFG_LEN_HS  (9 + VENDOR_LEN_HS + 8 + 9 + NCM_FUNCTIONAL_LEN + 7 + 9 + 9 + 7 + 7 + DFU_LEN)
 /* dma4's configuration header: 0x80 (bus powered), bMaxPower 1 */
-#define CFG_HDR(len)  0x09, CY_U3P_USB_CONFIG_DESCR, LO(len), HI(len), NUM_IFS, 0x01, 0x00, 0x80, 0x01
+#define CFG_HDR(len)  0x09, CY_U3P_USB_CONFIG_DESCR, LO(len), HI(len), NUM_IFS, 0x01, CFG_STRING, 0x80, 0x01
 
 const uint8_t net_usb_ss_config_desc[] __attribute__ ((aligned (32))) =
 {
@@ -220,7 +222,7 @@ static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(
 static uint32_t get32(const uint8_t *p) { return p[0] | (p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 static void chk(CyU3PReturnStatus_t s) { if (s != CY_U3P_SUCCESS) n_dma_err++; }
 
-/* GET_NET_INFO [8] features (vendor builds); net3 names them in the DFU firmware alternate instead ("feat=0x..") */
+/* GET_NET_INFO [8] features (vendor builds); net3 names them in its configuration string instead ("feat=0x..") */
 #define NET_FEATURES    (NET_FEATURE_NCM | (NET_LAYOUT_B ? NET_FEATURE_LAYOUT_B : 0) \
                          | (B200_NET2 ? NET_FEATURE_NET2 | NET_FEATURE_BUILD_INFO : 0) | (B200_NET3 ? NET_FEATURE_NO_DATA_PAIR | NET_FEATURE_DFU_FPGA_NAME | NET_FEATURE_DFU_FPGA_SHA256 : 0))
 
@@ -259,14 +261,15 @@ void net_init(void)
 const uint8_t *net_dev_qual_desc(void) { return net_dev_qual_desc_; }
 
 #if B200_NET3
-/* The DFU alternates' names (iInterface), which `dfu-util -l` and any USB lister print without opening anything:
- * alternate 0 "FPGA bitstream" (+ the running image's hash: net_dfu_fpga_loaded), alternate 1 the running firmware's
- * identity: the image string's tag, release, build id and date, the silicon (part, SDK, SYS_CLK) that GET_PART_INFO
- * used to report, and the feature bits GET_NET_INFO reported. Built at start-up (the part number and SYS_CLK are read
- * from the chip). At most 126 characters (a string descriptor is at most 255 bytes). */
+/* net3's strings, which any USB lister prints without opening anything: the DFU alternate's name (iInterface, also
+ * `dfu-util -l`) "FPGA bitstream" (+ the running image's hash: net_dfu_fpga_loaded), and the configuration's name
+ * (iConfiguration; sysfs "configuration" on Linux) the running firmware's identity: the image string's tag, release,
+ * build id and date, the silicon (part, SDK, SYS_CLK) that GET_PART_INFO used to report, and the feature bits
+ * GET_NET_INFO reported. Built at start-up (the part number and SYS_CLK are read from the chip). At most 126
+ * characters (a string descriptor is at most 255 bytes). */
 #include "cyfxversion.h"
 static uint8_t dfu_fpga_str[2 + 2 * 64] __attribute__ ((aligned (32)));
-static uint8_t dfu_fw_str[2 + 2 * 126] __attribute__ ((aligned (32)));
+static uint8_t net_fw_str[2 + 2 * 126] __attribute__ ((aligned (32)));
 
 static int put_str(char *o, int n, int cap, const char *t) { while (*t && n < cap) o[n++] = *t++; return n; }
 static int put_dec(char *o, int n, int cap, uint32_t v)
@@ -328,9 +331,9 @@ static void dfu_strings(void)
     n = put_dec(a, n, cap, sysclk);
     n = put_str(a, n, cap, " feat=0x");               /* GET_NET_INFO's feature bits (bit 5: no vendor data pair) */
     n = put_hex(a, n, cap, NET_FEATURES, 2);
-    utf16_desc(dfu_fw_str, a, n);
+    utf16_desc(net_fw_str, a, n);
     CyU3PUsbSetDesc(CY_U3P_USB_SET_STRING_DESCR, DFU_STR_FPGA, dfu_fpga_str);
-    CyU3PUsbSetDesc(CY_U3P_USB_SET_STRING_DESCR, DFU_STR_FW, dfu_fw_str);
+    CyU3PUsbSetDesc(CY_U3P_USB_SET_STRING_DESCR, NET_FW_STRING_INDEX, net_fw_str);
 }
 #endif
 
